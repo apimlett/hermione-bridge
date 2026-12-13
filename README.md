@@ -212,6 +212,9 @@ Environment variables, or keys in a TOML file passed with `--config` (environmen
 | `HERMES_BRIDGE_NEW_PROFILE_PREFIX` | unset | Reserved new-profile namespace, e.g. `mobile-`. Either scope setting activates mobile safety controls. |
 | `HERMES_BRIDGE_TIMEOUT` | `30` | Seconds per Hermes call. |
 | `HERMES_BRIDGE_HERMES_HOME` | `~/.hermes` | Hermes's root home, for slash commands. Profile `<p>` is `<root>/profiles/<p>`. |
+| `HERMES_BRIDGE_NEW_PROFILE_BACKEND` | unset | Sandbox every profile the bridge creates. Only `docker`. See [Sandboxed new profiles](#sandboxed-new-profiles). |
+| `HERMES_BRIDGE_NEW_PROFILE_CPU` | Hermes default | CPU cores per new profile's container (0.25–64). Needs a backend. |
+| `HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB` | Hermes default | Memory per new profile's container (256–262144 MB). Needs a backend. |
 
 CLI: `hermes-bridge serve` (default), `hermes-bridge init --key-file … --dashboard-token-file …` (creates
 missing secret files, never prints them), `hermes-bridge check` (prints the compatibility report; exit 1 if
@@ -262,6 +265,42 @@ Omitting **both** settings preserves the original unrestricted upstream behavior
 legacy clients. `dashboard_profile` is only the dashboard's plugin capability selector, **not**
 an authorization boundary. This scope protects the bridge API, not the separate chat API or
 arbitrary tools an agent can run: keep per-profile chat credentials and OS isolation separate.
+
+## Sandboxed new profiles
+
+A Hermes profile with no `terminal.backend` runs its commands directly on the host, as the user
+Hermes runs as. A client that can create profiles could therefore create agents with that user's
+full access. Set a sandbox policy so every profile the bridge creates gets its own container:
+
+```toml
+new_profile_backend = "docker"
+new_profile_cpu = 2
+new_profile_memory_mb = 4096
+```
+
+On `POST /v1/profiles`, after Hermes creates the profile, the bridge:
+
+1. writes `terminal.backend` and the limits to the new profile's config (`PUT /api/config?profile=`,
+   deep-merged, so it also overrides a backend a cloned config carried);
+2. reads the profile's effective config back and checks every value landed;
+3. only then provisions the profile's API key.
+
+If step 1 fails the response is `502 sandbox_failed`; if step 2 doesn't match, `502
+sandbox_unverified`. Both carry `profile_created: true`, and the profile has **no API key**, so no
+client can chat with an unsandboxed agent. Fix the sandbox on the server (`hermes -p <name> config
+set terminal.backend docker`), then provision a key with `POST /v1/profiles/<name>/key`. A
+successful creation returns `profile.sandbox`; `GET /v1/status` reports the policy under
+`policy.new_profile_sandbox`.
+
+Requirements and limits:
+
+- Docker (or rootless Docker) must be reachable by the user Hermes runs as; Hermes's Docker
+  backend docs cover images, mounts and credential passthrough. Hosted backends (Modal, Daytona,
+  Vercel) are not accepted: they run commands and data on someone else's infrastructure.
+- The policy applies only to profiles the bridge creates. Existing profiles keep their own
+  `terminal.backend`; switch them on the server.
+- A container is an isolation boundary for the agent's tools, not for Hermes itself: the agent
+  loop, memory, sessions and model credentials stay on the host.
 
 ## API
 

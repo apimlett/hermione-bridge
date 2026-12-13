@@ -6,6 +6,14 @@
 allowed_profiles = ["default"]                  # HERMES_BRIDGE_ALLOWED_PROFILES: comma-separated IDs in env
 new_profile_prefix = "mobile-"                  # HERMES_BRIDGE_NEW_PROFILE_PREFIX
 
+# Sandbox every profile the bridge creates. Hermes runs a profile without terminal.backend
+# directly on this machine as the Hermes user. With this set, a new profile gets its own Docker
+# container (needs Docker or rootless Docker on the host) before its API key exists; if the
+# setting can't be written and read back, the profile is left without a key.
+new_profile_backend = "docker"                  # HERMES_BRIDGE_NEW_PROFILE_BACKEND (only "docker")
+new_profile_cpu = 2                             # HERMES_BRIDGE_NEW_PROFILE_CPU: CPU cores per container
+new_profile_memory_mb = 4096                    # HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB
+
 listen = "127.0.0.1:8765"                         # HERMES_BRIDGE_LISTEN
 dashboard_url = "http://127.0.0.1:9120"           # HERMES_BRIDGE_DASHBOARD_URL
 dashboard_token_file = "/etc/hermes-bridge/dashboard-token"  # HERMES_BRIDGE_DASHBOARD_TOKEN_FILE

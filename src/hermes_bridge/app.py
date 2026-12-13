@@ -250,7 +250,8 @@ class Bridge:
 
     def status(self, **_) -> Result:
         result = self.compat(force=True)
-        return (200 if result["ok"] else 503), {"bridge": {"version": __version__}, **result}
+        return (200 if result["ok"] else 503), {"bridge": {"version": __version__}, **result,
+                                                "policy": {"new_profile_sandbox": self.cfg.new_profile_sandbox}}
 
     def list_profiles(self, **_) -> Result:
         body = self._call("GET", "/api/profiles")
@@ -283,6 +284,7 @@ class Bridge:
         payload = _pick(body, {"description": str, "clone_from": str, "provider": str, "model": str, "soul": str})
         payload["name"] = name
         created = self._call("POST", "/api/profiles", body=payload)
+        sandbox = self._apply_sandbox(name)
         key = secrets.token_hex(32)
         resp = self.dash.request("PUT", "/api/env", query={"profile": name},
                                  body={"key": "API_SERVER_KEY", "value": key, "profile": name})
@@ -292,15 +294,52 @@ class Bridge:
                             f"Profile '{name}' was created, but writing its API key failed: {err.message}. "
                             "Retry with POST /v1/profiles/{name}/key.", profile_created=True)
         return 201, {"profile": {"id": name, "display_name": name, "description": payload.get("description", ""),
-                                 "model_set": created.get("model_set"), "model_error": created.get("model_error")},
+                                 "model_set": created.get("model_set"), "model_error": created.get("model_error"),
+                                 **({"sandbox": sandbox} if sandbox else {})},
                      "api_key": key,
                      "note": "Shown once. Store it in the app; the bridge cannot show it again."}
+
+    def _apply_sandbox(self, name: str) -> Optional[dict]:
+        """Give a just-created profile the configured terminal sandbox, then read it back.
+
+        Runs before the profile's API key exists, so a profile whose sandbox did not land is
+        never usable from the phone: without this, Hermes runs its commands directly on the host.
+        Deep-merged over the profile's config, so it also overrides a backend a clone carried."""
+        policy = self.cfg.new_profile_sandbox
+        if not policy:
+            return None
+        terminal = {"backend": policy["backend"]}
+        if policy["cpu"] is not None:
+            terminal["container_cpu"] = policy["cpu"]
+        if policy["memory_mb"] is not None:
+            terminal["container_memory"] = policy["memory_mb"]
+        resp = self.dash.request("PUT", "/api/config", query={"profile": name},
+                                 body={"config": {"terminal": terminal}, "profile": name})
+        if resp.status != 200:
+            err = _upstream_error(resp)
+            raise HttpError(502, "sandbox_failed",
+                            f"Profile '{name}' was created, but setting its {policy['backend']} sandbox failed: "
+                            f"{err.message}. It has no API key and can't be used until the sandbox is set on the server.",
+                            profile_created=True)
+        # Effective config (defaults merged): Hermes may strip a saved value equal to its default.
+        back = self.dash.request("GET", "/api/config", query={"profile": name})
+        saved = back.body.get("terminal") if back.status == 200 and isinstance(back.body, dict) else None
+        if not isinstance(saved, dict) or any(saved.get(k) != v for k, v in terminal.items()):
+            raise HttpError(502, "sandbox_unverified",
+                            f"Profile '{name}' was created, but its {policy['backend']} sandbox setting could not be "
+                            "confirmed. It has no API key and can't be used until the sandbox is checked on the server.",
+                            profile_created=True)
+        return dict(policy)
 
     def rotate_key(self, p: str, **_) -> Result:
         if p == "default":
             raise HttpError(409, "default_key_managed",
                             "The default profile's API key is the server's main API_SERVER_KEY; change it on the server.")
         self._require_profile(p)
+        if self.cfg.new_profile_sandbox and self._api_key_set(p) is False:
+            # First key for a profile, e.g. after a creation whose sandbox failed: don't let key
+            # provisioning bypass the policy. Re-applies and verifies (idempotent) before the key.
+            self._apply_sandbox(p)
         key = secrets.token_hex(32)
         self._call("PUT", "/api/env", query={"profile": p}, body={"key": "API_SERVER_KEY", "value": key, "profile": p})
         return 200, {"profile": p, "api_key": key,
