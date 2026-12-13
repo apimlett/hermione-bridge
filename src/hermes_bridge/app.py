@@ -332,7 +332,8 @@ class Bridge:
         if not all(saved.get(k) in (None, v) for k, v in self._ISOLATING_DEFAULTS.items()):
             return False
         # An enabled local (stdio) MCP server runs on the host whatever the terminal backend is.
-        return not self._host_mcp_servers(name, enabled_only=True)
+        hosts = self._host_mcp_servers(name, enabled_only=True)
+        return hosts is not None and not hosts  # unreadable list counts as unsafe
 
     def _host_mcp_servers(self, p: str, enabled_only: bool = False) -> Optional[set]:
         """Names of the profile's MCP servers that Hermes would run on the host (anything not

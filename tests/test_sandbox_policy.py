@@ -253,6 +253,15 @@ class SandboxPolicyTest(unittest.TestCase):
         self.assertEqual(body["error"]["code"], "sandbox_unverified")
         self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
 
+    def test_unreadable_mcp_list_fails_the_sandbox_check(self):
+        self.dash.fake.broken_methods.add(("GET", "/api/mcp/servers"))
+        status, body = self.create()
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["code"], "sandbox_unverified")
+        self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
+        self.assertEqual(self.key("mobile-helper")[0], 502)
+        self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
+
     def test_toml_policy_types_are_strict(self):
         import tempfile
         for snippet in ("new_profile_backend = \"docker\"\nnew_profile_cpu = true\n",
