@@ -229,6 +229,30 @@ class SandboxPolicyTest(unittest.TestCase):
         self.dash.fake.broken_methods.add(("GET", "/api/config"))
         self.assertEqual(self.mcp("default", {"name": "files", "command": "npx"})[0], 403)
 
+    def test_existing_local_mcp_server_cannot_be_enabled_or_tested_on_a_sandboxed_profile(self):
+        import json
+        self.assertEqual(self.create()[0], 201)
+        self.dash.fake.mcp["mobile-helper"] = [
+            {"name": "files", "transport": "stdio", "command": "npx", "enabled": False},
+            {"name": "remote", "transport": "http", "url": "https://mcp.example.com", "enabled": False}]
+        auth = {"authorization": "Bearer synthetic-test-key"}
+        on = json.dumps({"enabled": True}).encode()
+        self.assertEqual(self.bridge.handle("PUT", "/v1/profiles/mobile-helper/mcp/files/enabled", {}, auth, on)[0], 403)
+        self.assertEqual(self.bridge.handle("POST", "/v1/profiles/mobile-helper/mcp/files/test", {}, auth, b"")[0], 403)
+        self.assertEqual(self.bridge.handle("PUT", "/v1/profiles/mobile-helper/mcp/remote/enabled", {}, auth, on)[0], 200)
+        off = json.dumps({"enabled": False}).encode()
+        self.assertEqual(self.bridge.handle("PUT", "/v1/profiles/mobile-helper/mcp/files/enabled", {}, auth, off)[0], 200)
+
+    def test_enabled_local_mcp_server_blocks_the_first_key(self):
+        self.dash.fake.broken.add("/api/config")
+        self.assertEqual(self.create()[0], 502)
+        self.dash.fake.broken.discard("/api/config")
+        self.dash.fake.mcp["mobile-helper"] = [{"name": "files", "transport": "stdio", "command": "npx", "enabled": True}]
+        status, body = self.key("mobile-helper")
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["code"], "sandbox_unverified")
+        self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
+
     def test_toml_policy_types_are_strict(self):
         import tempfile
         for snippet in ("new_profile_backend = \"docker\"\nnew_profile_cpu = true\n",

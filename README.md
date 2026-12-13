@@ -305,7 +305,10 @@ While the policy is on:
 Independently of the policy, the bridge refuses local (`command`) MCP servers and MCP catalog
 installs (`403 host_mcp_denied`) for any profile whose `terminal.backend` isn't `local`, or whose
 backend it can't read. Hermes runs those MCP servers as host processes, outside the terminal
-sandbox. Remote (URL) MCP servers are still allowed.
+sandbox. Switching on or test-starting an existing local MCP server on such a profile is refused
+too, and a profile with an enabled local MCP server fails the sandbox check, so it gets no API
+key. Remote (URL) MCP servers are still allowed; note that Hermes connects to them from the host,
+so a remote server can reach services the container can't.
 
 Requirements and limits:
 

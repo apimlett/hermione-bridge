@@ -117,7 +117,7 @@ class FakeHermes:
         if (method, path) == ("POST", "/api/gateway/restart"):
             return 200, {"ok": True, "pid": 42, "name": "gateway-restart"}
         if (method, path) == ("GET", "/api/mcp/servers"):
-            return 200, {"servers": self.mcp[prof]}
+            return 200, {"servers": self.mcp.get(prof, [])}
         if (method, path) == ("POST", "/api/mcp/servers"):
             # Stored like upstream _mcp_server_summary: the bearer token goes to .env, never into the row.
             row = {"name": body["name"], "transport": "http" if body.get("url") else "stdio", "url": body.get("url"),

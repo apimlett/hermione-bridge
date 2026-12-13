@@ -329,7 +329,20 @@ class Bridge:
             return False
         if any(saved.get(k) != v for k, v in self._policy_terminal().items()):
             return False
-        return all(saved.get(k) in (None, v) for k, v in self._ISOLATING_DEFAULTS.items())
+        if not all(saved.get(k) in (None, v) for k, v in self._ISOLATING_DEFAULTS.items()):
+            return False
+        # An enabled local (stdio) MCP server runs on the host whatever the terminal backend is.
+        return not self._host_mcp_servers(name, enabled_only=True)
+
+    def _host_mcp_servers(self, p: str, enabled_only: bool = False) -> Optional[set]:
+        """Names of the profile's MCP servers that Hermes would run on the host (anything not
+        reached over a URL). None when the list can't be read, which callers treat as unsafe."""
+        resp = self.dash.request("GET", "/api/mcp/servers", query={"profile": p})
+        servers = resp.body.get("servers") if resp.status == 200 and isinstance(resp.body, dict) else None
+        if not isinstance(servers, list):
+            return None
+        return {s.get("name") for s in servers if isinstance(s, dict) and s.get("transport") != "http"
+                and (not enabled_only or s.get("enabled", True) is not False)}
 
     def _apply_sandbox(self, name: str) -> Optional[dict]:
         """Give a profile the configured terminal sandbox, then verify it from the effective config.
@@ -439,12 +452,29 @@ class Bridge:
     def mcp_remove(self, p: str, name: str, **_) -> Result:
         return 200, self._call("DELETE", f"/api/mcp/servers/{quote(name)}", query={"profile": p})
 
+    def _refuse_host_mcp_server(self, p: str, name: str) -> None:
+        # Switching on or test-starting an existing local server would run it on the host, outside
+        # the profile's sandbox (it may predate the sandbox, or have been added on the server).
+        if not self._terminal_isolated(p):
+            return
+        try:
+            host = self._host_mcp_servers(p)
+        except UpstreamUnreachable:
+            host = None
+        if host is None or name in host:
+            raise HttpError(403, "host_mcp_denied",
+                            f"Profile '{p}' runs its tools in a sandbox, and MCP server '{name}' would run on the "
+                            "host outside it. Change it on the server deliberately if that's intended.")
+
     def mcp_enabled(self, p: str, name: str, body: dict, **_) -> Result:
         enabled = _bool(body, "enabled")
+        if enabled:
+            self._refuse_host_mcp_server(p, name)
         return 200, self._call("PUT", f"/api/mcp/servers/{quote(name)}/enabled", query={"profile": p},
                                body={"enabled": enabled, "profile": p})
 
     def mcp_test(self, p: str, name: str, **_) -> Result:
+        self._refuse_host_mcp_server(p, name)
         return 200, self._call("POST", f"/api/mcp/servers/{quote(name)}/test", query={"profile": p})
 
     def mcp_catalog(self, p: str, **_) -> Result:
