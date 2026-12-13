@@ -254,7 +254,13 @@ class SandboxPolicyTest(unittest.TestCase):
         self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
 
     def test_unreadable_mcp_list_fails_the_sandbox_check(self):
-        self.dash.fake.broken_methods.add(("GET", "/api/mcp/servers"))
+        # Only this profile's list fails (the unscoped list is a compatibility probe).
+        real = self.dash.fake.route
+        def route(method, path, q, body, token):
+            if (method, path) == ("GET", "/api/mcp/servers") and q.get("profile") == "mobile-helper":
+                return 500, {"detail": "boom"}
+            return real(method, path, q, body, token)
+        self.dash.fake.route = route
         status, body = self.create()
         self.assertEqual(status, 502)
         self.assertEqual(body["error"]["code"], "sandbox_unverified")
