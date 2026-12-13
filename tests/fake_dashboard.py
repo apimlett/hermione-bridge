@@ -39,6 +39,9 @@ class FakeHermes:
                      "scout": []}
         self.plugin_enabled = {"web-tools": True}
         self.souls = {"default": "You are Hermes."}
+        self.config: dict[str, dict] = {}
+        self.config_put_ignored = False
+        self.broken_methods: set[tuple[str, str]] = set()  # (method, path) pairs that 404
 
     # -- server plumbing
     def start(self):
@@ -79,7 +82,7 @@ class FakeHermes:
 
     # -- routes
     def route(self, method, path, q, body, token):
-        if path in self.broken:
+        if path in self.broken or (method, path) in self.broken_methods:
             return 404, {"detail": "Not Found"}
         if path.startswith("/api/") and path not in PUBLIC and token != TOKEN:
             return 401, {"detail": "Unauthorized"}
@@ -114,7 +117,7 @@ class FakeHermes:
         if (method, path) == ("POST", "/api/gateway/restart"):
             return 200, {"ok": True, "pid": 42, "name": "gateway-restart"}
         if (method, path) == ("GET", "/api/mcp/servers"):
-            return 200, {"servers": self.mcp[prof]}
+            return 200, {"servers": self.mcp.get(prof, [])}
         if (method, path) == ("POST", "/api/mcp/servers"):
             # Stored like upstream _mcp_server_summary: the bearer token goes to .env, never into the row.
             row = {"name": body["name"], "transport": "http" if body.get("url") else "stdio", "url": body.get("url"),
@@ -181,4 +184,23 @@ class FakeHermes:
                 return 200, {"content": self.souls.get(m[1], ""), "exists": m[1] in self.souls}
             self.souls[m[1]] = body["content"]
             return 200, {"ok": True}
+        # Shaped like hermes_cli/web_routers/config_env.py: GET returns the profile's config
+        # (include_defaults=false -> raw saved YAML only); PUT deep-merges {"config": {...}} over disk.
+        if (method, path) == ("GET", "/api/config"):
+            raw = self.config.setdefault(prof, {})
+            if q.get("include_defaults", "true").lower() == "false":
+                return 200, json.loads(json.dumps(raw))
+            return 200, _deep_merge({"terminal": {"backend": "local", "container_cpu": 1, "container_memory": 5120}}, raw)
+        if (method, path) == ("PUT", "/api/config"):
+            if self.config_put_ignored:
+                return 200, {"ok": True}  # simulate a save that silently did not land
+            self.config[prof] = _deep_merge(self.config.setdefault(prof, {}), body["config"])
+            return 200, {"ok": True}
         return 404, {"detail": "Not Found"}
+
+
+def _deep_merge(base: dict, incoming: dict) -> dict:
+    out = json.loads(json.dumps(base))
+    for k, v in incoming.items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out

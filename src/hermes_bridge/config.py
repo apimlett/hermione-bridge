@@ -19,7 +19,15 @@ ENV = {
     "timeout": "HERMES_BRIDGE_TIMEOUT",
     "hermes_home": "HERMES_BRIDGE_HERMES_HOME",
     "worker_observability": "HERMES_BRIDGE_WORKER_OBSERVABILITY",
+    "new_profile_backend": "HERMES_BRIDGE_NEW_PROFILE_BACKEND",
+    "new_profile_cpu": "HERMES_BRIDGE_NEW_PROFILE_CPU",
+    "new_profile_memory_mb": "HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB",
 }
+
+# Terminal backends the new-profile sandbox policy may set. Only host-local isolation: hosted
+# sandboxes (modal, daytona, vercel_sandbox) run the agent's commands and data on someone else's
+# infrastructure, and "local" is the unsandboxed default the policy exists to avoid.
+SANDBOX_BACKENDS = ("docker",)
 
 
 class ConfigError(Exception):
@@ -42,9 +50,25 @@ class Config:
     new_profile_prefix: str | None = None
     worker_observability: bool = False
 
+    # New-profile sandbox policy. Hermes runs a profile with no terminal.backend directly on the
+    # host as the Hermes user; when set, every profile the bridge creates gets this backend and
+    # these limits before its API key is provisioned. None = leave Hermes's default.
+    new_profile_backend: str | None = None
+    new_profile_cpu: float | None = None
+    new_profile_memory_mb: int | None = None
+
     def __post_init__(self) -> None:
         if type(self.worker_observability) is not bool:
             raise ConfigError("worker_observability must be a boolean")
+        if self.new_profile_backend is not None and self.new_profile_backend not in SANDBOX_BACKENDS:
+            raise ConfigError(f"new_profile_backend must be one of {', '.join(SANDBOX_BACKENDS)} "
+                              f"(got {self.new_profile_backend!r})")
+        if self.new_profile_backend is None and (self.new_profile_cpu is not None or self.new_profile_memory_mb is not None):
+            raise ConfigError("new_profile_cpu / new_profile_memory_mb need new_profile_backend")
+        if self.new_profile_cpu is not None and not (0.25 <= self.new_profile_cpu <= 64):
+            raise ConfigError("new_profile_cpu must be between 0.25 and 64")
+        if self.new_profile_memory_mb is not None and not (256 <= self.new_profile_memory_mb <= 262144):
+            raise ConfigError("new_profile_memory_mb must be between 256 and 262144")
         if self.allowed_profiles is not None:
             if (not isinstance(self.allowed_profiles, tuple)
                     or any(not isinstance(p, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", p)
@@ -58,6 +82,13 @@ class Config:
     @property
     def mobile_scope(self) -> bool:
         return self.allowed_profiles is not None or self.new_profile_prefix is not None
+
+    @property
+    def new_profile_sandbox(self) -> dict | None:
+        """The policy as written to and reported for new profiles, or None when unset."""
+        if self.new_profile_backend is None:
+            return None
+        return {"backend": self.new_profile_backend, "cpu": self.new_profile_cpu, "memory_mb": self.new_profile_memory_mb}
 
     def dashboard_token(self) -> str:
         return _read_secret(self.dashboard_token_file, "dashboard token")
@@ -88,6 +119,20 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
     for key, var in ENV.items():
         if var in env and (key in ("allowed_profiles", "new_profile_prefix", "worker_observability") or env[var]):
             raw[key] = env[var]
+    for key, kind in (("new_profile_cpu", float), ("new_profile_memory_mb", int)):
+        if key in raw:
+            value = raw[key]
+            try:
+                if isinstance(value, bool):
+                    raise ValueError
+                number = float(value)
+                if kind is int and not number.is_integer():
+                    raise ValueError
+                raw[key] = kind(number)
+            except (TypeError, ValueError):
+                raise ConfigError(f"{key} must be {'a whole' if kind is int else 'a'} number, got {value!r}") from None
+    if "new_profile_backend" in raw and not (isinstance(raw["new_profile_backend"], str) and raw["new_profile_backend"]):
+        raise ConfigError(f"new_profile_backend must be a backend name, got {raw['new_profile_backend']!r}")
     workers = raw.get("worker_observability", False)
     if isinstance(workers, str) and workers in ("true", "false"):
         workers = workers == "true"
@@ -114,4 +159,6 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
         worker_observability=workers,
         base_path=base, dashboard_profile=str(raw.get("dashboard_profile", "default")),
         timeout=float(raw.get("timeout", 30)),
-        hermes_home=Path(str(raw.get("hermes_home", "~/.hermes"))).expanduser())
+        hermes_home=Path(str(raw.get("hermes_home", "~/.hermes"))).expanduser(),
+        new_profile_backend=raw.get("new_profile_backend"),
+        new_profile_cpu=raw.get("new_profile_cpu"), new_profile_memory_mb=raw.get("new_profile_memory_mb"))

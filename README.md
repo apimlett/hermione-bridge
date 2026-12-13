@@ -212,6 +212,9 @@ Environment variables, or keys in a TOML file passed with `--config` (environmen
 | `HERMES_BRIDGE_NEW_PROFILE_PREFIX` | unset | Reserved new-profile namespace, e.g. `mobile-`. Either scope setting activates mobile safety controls. |
 | `HERMES_BRIDGE_TIMEOUT` | `30` | Seconds per Hermes call. |
 | `HERMES_BRIDGE_HERMES_HOME` | `~/.hermes` | Hermes's root home, for slash commands. Profile `<p>` is `<root>/profiles/<p>`. |
+| `HERMES_BRIDGE_NEW_PROFILE_BACKEND` | unset | Sandbox every profile the bridge creates. Only `docker`. See [Sandboxed new profiles](#sandboxed-new-profiles). |
+| `HERMES_BRIDGE_NEW_PROFILE_CPU` | Hermes default | CPU cores per new profile's container (0.25–64). Needs a backend. |
+| `HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB` | Hermes default | Memory per new profile's container (256–262144 MB). Needs a backend. |
 
 CLI: `hermes-bridge serve` (default), `hermes-bridge init --key-file … --dashboard-token-file …` (creates
 missing secret files, never prints them), `hermes-bridge check` (prints the compatibility report; exit 1 if
@@ -262,6 +265,62 @@ Omitting **both** settings preserves the original unrestricted upstream behavior
 legacy clients. `dashboard_profile` is only the dashboard's plugin capability selector, **not**
 an authorization boundary. This scope protects the bridge API, not the separate chat API or
 arbitrary tools an agent can run: keep per-profile chat credentials and OS isolation separate.
+
+## Sandboxed new profiles
+
+A Hermes profile with no `terminal.backend` runs its commands directly on the host, as the user
+Hermes runs as. A client that can create profiles could therefore create agents with that user's
+full access. Set a sandbox policy so every profile the bridge creates gets its own container:
+
+```toml
+new_profile_backend = "docker"
+new_profile_cpu = 2
+new_profile_memory_mb = 4096
+```
+
+On `POST /v1/profiles`, after Hermes creates the profile, the bridge:
+
+1. writes `terminal.backend` and the limits to the new profile's config (`PUT /api/config?profile=`);
+2. reads the profile's effective config back and checks that every value landed **and** that no
+   isolation-breaking terminal setting is present (`docker_volumes`, `docker_extra_args`,
+   `docker_mount_cwd_to_workspace`, `docker_forward_env`, `docker_env`,
+   `docker_shared_container_key`, `env_passthrough`, `credential_files`);
+3. only then provisions the profile's API key.
+
+If step 1 fails (or the dashboard stops answering) the response is `502 sandbox_failed`; if step 2
+doesn't pass, `502 sandbox_unverified`. Both carry `profile_created: true`, and the profile has
+**no API key**, so no client can chat with an unsandboxed agent. A successful creation returns
+`profile.sandbox`; `GET /v1/status` reports the policy under `policy.new_profile_sandbox`.
+
+While the policy is on:
+
+- `clone_from` is refused (`403 clone_denied`). A clone carries the source's whole terminal
+  section, including host mounts and passthrough settings. Sandboxed profiles start fresh.
+- `POST /v1/profiles/<name>/key` for a profile with no key (or whose key status Hermes can't
+  report) issues one only if the profile's effective config passes the same check. A profile in
+  the creation namespace (`new_profile_prefix`) is (re)sandboxed first; any other profile is left
+  unchanged and refused with `409 sandbox_required` until it's sandboxed on the server (`hermes -p
+  <name> config set terminal.backend docker`). Rotating an existing key never touches config.
+
+Independently of the policy, the bridge refuses local (`command`) MCP servers and MCP catalog
+installs (`403 host_mcp_denied`) for any profile whose `terminal.backend` isn't `local`, or whose
+backend it can't read. Hermes runs those MCP servers as host processes, outside the terminal
+sandbox. Switching on or test-starting an existing local MCP server on such a profile is refused
+too, and a profile with an enabled local MCP server fails the sandbox check, so it gets no API
+key. Remote (URL) MCP servers are still allowed; note that Hermes connects to them from the host,
+so a remote server can reach services the container can't.
+
+Requirements and limits:
+
+- Docker (or rootless Docker) must be reachable by the user Hermes runs as. The bridge verifies
+  the configuration, not that Docker is running: on a host without Docker, sandboxed agents'
+  tools fail at run time. Hosted backends (Modal, Daytona, Vercel) are not accepted: they run
+  commands and data on someone else's infrastructure.
+- The policy applies to profiles the bridge creates. Other existing profiles keep their own
+  `terminal.backend`; switch them on the server.
+- The container isolates the agent's terminal, file, code and browser tools. It does not isolate
+  Hermes itself: the agent loop, memory, sessions and model credentials stay on the host, as
+  does anything added outside the bridge, such as plugins or MCP servers configured on the server.
 
 ## API
 
