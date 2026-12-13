@@ -280,27 +280,44 @@ new_profile_memory_mb = 4096
 
 On `POST /v1/profiles`, after Hermes creates the profile, the bridge:
 
-1. writes `terminal.backend` and the limits to the new profile's config (`PUT /api/config?profile=`,
-   deep-merged, so it also overrides a backend a cloned config carried);
-2. reads the profile's effective config back and checks every value landed;
+1. writes `terminal.backend` and the limits to the new profile's config (`PUT /api/config?profile=`);
+2. reads the profile's effective config back and checks that every value landed **and** that no
+   isolation-breaking terminal setting is present (`docker_volumes`, `docker_extra_args`,
+   `docker_mount_cwd_to_workspace`, `docker_forward_env`, `docker_env`,
+   `docker_shared_container_key`, `env_passthrough`, `credential_files`);
 3. only then provisions the profile's API key.
 
-If step 1 fails the response is `502 sandbox_failed`; if step 2 doesn't match, `502
-sandbox_unverified`. Both carry `profile_created: true`, and the profile has **no API key**, so no
-client can chat with an unsandboxed agent. Fix the sandbox on the server (`hermes -p <name> config
-set terminal.backend docker`), then provision a key with `POST /v1/profiles/<name>/key`. A
-successful creation returns `profile.sandbox`; `GET /v1/status` reports the policy under
-`policy.new_profile_sandbox`.
+If step 1 fails (or the dashboard stops answering) the response is `502 sandbox_failed`; if step 2
+doesn't pass, `502 sandbox_unverified`. Both carry `profile_created: true`, and the profile has
+**no API key**, so no client can chat with an unsandboxed agent. A successful creation returns
+`profile.sandbox`; `GET /v1/status` reports the policy under `policy.new_profile_sandbox`.
+
+While the policy is on:
+
+- `clone_from` is refused (`403 clone_denied`). A clone carries the source's whole terminal
+  section, including host mounts and passthrough settings. Sandboxed profiles start fresh.
+- `POST /v1/profiles/<name>/key` for a profile with no key (or whose key status Hermes can't
+  report) issues one only if the profile's effective config passes the same check. A profile in
+  the creation namespace (`new_profile_prefix`) is (re)sandboxed first; any other profile is left
+  unchanged and refused with `409 sandbox_required` until it's sandboxed on the server (`hermes -p
+  <name> config set terminal.backend docker`). Rotating an existing key never touches config.
+
+Independently of the policy, the bridge refuses local (`command`) MCP servers and MCP catalog
+installs (`403 host_mcp_denied`) for any profile whose `terminal.backend` isn't `local`, or whose
+backend it can't read. Hermes runs those MCP servers as host processes, outside the terminal
+sandbox. Remote (URL) MCP servers are still allowed.
 
 Requirements and limits:
 
-- Docker (or rootless Docker) must be reachable by the user Hermes runs as; Hermes's Docker
-  backend docs cover images, mounts and credential passthrough. Hosted backends (Modal, Daytona,
-  Vercel) are not accepted: they run commands and data on someone else's infrastructure.
-- The policy applies only to profiles the bridge creates. Existing profiles keep their own
+- Docker (or rootless Docker) must be reachable by the user Hermes runs as. The bridge verifies
+  the configuration, not that Docker is running: on a host without Docker, sandboxed agents'
+  tools fail at run time. Hosted backends (Modal, Daytona, Vercel) are not accepted: they run
+  commands and data on someone else's infrastructure.
+- The policy applies to profiles the bridge creates. Other existing profiles keep their own
   `terminal.backend`; switch them on the server.
-- A container is an isolation boundary for the agent's tools, not for Hermes itself: the agent
-  loop, memory, sessions and model credentials stay on the host.
+- The container isolates the agent's terminal, file, code and browser tools. It does not isolate
+  Hermes itself: the agent loop, memory, sessions and model credentials stay on the host, as
+  does anything added outside the bridge, such as plugins or MCP servers configured on the server.
 
 ## API
 

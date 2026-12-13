@@ -26,6 +26,7 @@ PYTHONPATH=src python3 -m hermes_bridge --config <your.toml> serve
 
 - A private, loopback-only Hermes backend (`hermes serve --isolated`) for the bridge to call. Never proxy it.
 - The bridge on loopback, with mobile scope enabled (`allowed_profiles`, `new_profile_prefix`).
+- The new-profile sandbox policy enabled (`new_profile_backend = "docker"` plus limits), with Docker or rootless Docker reachable by the Hermes user. See README "Sandboxed new profiles".
 - One tailnet-only Tailscale Serve origin that maps the root to the Hermes API server and `/bridge` to the bridge (`base_path = "/bridge"` if the prefix isn't stripped). No Funnel.
 - Bridge key and dashboard token in mode-0600 files outside the repository.
 
@@ -54,6 +55,12 @@ PYTHONPATH=src python3 -m hermes_bridge --config <your.toml> serve
 - `src/hermes_bridge/server.py`: in scoped mode, keeps blank query values and rejects duplicate query parameters (`400 invalid_query`).
 - `examples/hermes-bridge.toml`: scope enabled by default (`["default"]`, `mobile-`).
 - `README.md`: configuration rows and the "Mobile profile scope" section.
+- New-profile sandbox policy (`new_profile_backend`, `new_profile_cpu`, `new_profile_memory_mb`; off by default):
+  - creation writes the backend and limits, verifies them and the absence of isolation-breaking terminal settings from the effective config, and only then provisions the API key (`502 sandbox_failed` / `sandbox_unverified`, no key);
+  - `clone_from` is refused while the policy is on (`403 clone_denied`);
+  - a first or unknown-status key is issued only to a verified sandboxed profile; profiles in the creation namespace are (re)sandboxed, others refused (`409 sandbox_required`);
+  - local (command) and catalog MCP servers are refused for any profile whose terminal isn't local (`403 host_mcp_denied`), because Hermes runs them on the host;
+  - `GET /v1/status` reports `policy.new_profile_sandbox`; tests in `tests/test_sandbox_policy.py`.
 - New files: `tests/test_mobile_scope.py` (15 tests), `CLAUDE.md`, `AGENTS.md` and `docs/`.
 
 ## Verified versus unverified

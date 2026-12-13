@@ -282,6 +282,10 @@ class Bridge:
         if not PROFILE_ID_RE.match(name) or name == "default":
             raise HttpError(400, "invalid_profile", "Pick a lowercase id: letters, digits, '-' or '_' (not 'default').")
         payload = _pick(body, {"description": str, "clone_from": str, "provider": str, "model": str, "soul": str})
+        if self.cfg.new_profile_sandbox and payload.get("clone_from"):
+            # A clone carries the source's whole terminal section (mounts, extra docker args, env
+            # and credential passthrough), which can undo the sandbox. Start sandboxed profiles fresh.
+            raise HttpError(403, "clone_denied", "Cloning is disabled while new profiles are sandboxed; create a fresh profile.")
         payload["name"] = name
         created = self._call("POST", "/api/profiles", body=payload)
         sandbox = self._apply_sandbox(name)
@@ -299,47 +303,84 @@ class Bridge:
                      "api_key": key,
                      "note": "Shown once. Store it in the app; the bridge cannot show it again."}
 
+    # Terminal settings that can undo a container's isolation (host mounts, raw docker flags, host
+    # env and credential passthrough, a container shared with another profile). A sandboxed profile
+    # must have them at their isolating defaults; a missing key means Hermes's default.
+    _ISOLATING_DEFAULTS = {"docker_volumes": [], "docker_extra_args": [], "docker_mount_cwd_to_workspace": False,
+                           "docker_forward_env": [], "docker_env": {}, "docker_shared_container_key": "",
+                           "env_passthrough": [], "credential_files": []}
+
+    def _policy_terminal(self) -> dict:
+        policy = self.cfg.new_profile_sandbox or {}
+        terminal = {"backend": policy.get("backend")}
+        if policy.get("cpu") is not None:
+            terminal["container_cpu"] = policy["cpu"]
+        if policy.get("memory_mb") is not None:
+            terminal["container_memory"] = policy["memory_mb"]
+        return terminal
+
+    def _sandbox_ok(self, name: str) -> bool:
+        """Whether the profile's *effective* config (defaults merged: Hermes may strip a saved value
+        equal to its default) carries the policy and no isolation-breaking terminal setting. Only
+        the terminal section is read; the rest of the config (which can hold credentials) is dropped."""
+        back = self.dash.request("GET", "/api/config", query={"profile": name})
+        saved = back.body.get("terminal") if back.status == 200 and isinstance(back.body, dict) else None
+        if not isinstance(saved, dict):
+            return False
+        if any(saved.get(k) != v for k, v in self._policy_terminal().items()):
+            return False
+        return all(saved.get(k) in (None, v) for k, v in self._ISOLATING_DEFAULTS.items())
+
     def _apply_sandbox(self, name: str) -> Optional[dict]:
-        """Give a just-created profile the configured terminal sandbox, then read it back.
+        """Give a profile the configured terminal sandbox, then verify it from the effective config.
 
         Runs before the profile's API key exists, so a profile whose sandbox did not land is
-        never usable from the phone: without this, Hermes runs its commands directly on the host.
-        Deep-merged over the profile's config, so it also overrides a backend a clone carried."""
+        never usable from a client: without this, Hermes runs its commands directly on the host."""
         policy = self.cfg.new_profile_sandbox
         if not policy:
             return None
-        terminal = {"backend": policy["backend"]}
-        if policy["cpu"] is not None:
-            terminal["container_cpu"] = policy["cpu"]
-        if policy["memory_mb"] is not None:
-            terminal["container_memory"] = policy["memory_mb"]
-        resp = self.dash.request("PUT", "/api/config", query={"profile": name},
-                                 body={"config": {"terminal": terminal}, "profile": name})
-        if resp.status != 200:
-            err = _upstream_error(resp)
-            raise HttpError(502, "sandbox_failed",
-                            f"Profile '{name}' was created, but setting its {policy['backend']} sandbox failed: "
-                            f"{err.message}. It has no API key and can't be used until the sandbox is set on the server.",
-                            profile_created=True)
-        # Effective config (defaults merged): Hermes may strip a saved value equal to its default.
-        back = self.dash.request("GET", "/api/config", query={"profile": name})
-        saved = back.body.get("terminal") if back.status == 200 and isinstance(back.body, dict) else None
-        if not isinstance(saved, dict) or any(saved.get(k) != v for k, v in terminal.items()):
+        failed = (f"Profile '{name}' exists, but setting its {policy['backend']} sandbox failed: {{}}. It has no API key "
+                  "and can't be used until the sandbox is set on the server.")
+        try:
+            resp = self.dash.request("PUT", "/api/config", query={"profile": name},
+                                     body={"config": {"terminal": self._policy_terminal()}, "profile": name})
+            if resp.status != 200:
+                raise HttpError(502, "sandbox_failed", failed.format(_upstream_error(resp).message), profile_created=True)
+            ok = self._sandbox_ok(name)
+        except UpstreamUnreachable:
+            raise HttpError(502, "sandbox_failed", failed.format("the Hermes dashboard didn't answer"),
+                            profile_created=True) from None
+        if not ok:
             raise HttpError(502, "sandbox_unverified",
-                            f"Profile '{name}' was created, but its {policy['backend']} sandbox setting could not be "
-                            "confirmed. It has no API key and can't be used until the sandbox is checked on the server.",
+                            f"Profile '{name}' exists, but its {policy['backend']} sandbox could not be confirmed "
+                            "(the setting didn't land, or the profile has terminal settings that weaken isolation). "
+                            "It has no API key and can't be used until the sandbox is checked on the server.",
                             profile_created=True)
         return dict(policy)
+
+    def _in_new_namespace(self, p: str) -> bool:
+        prefix = self.cfg.new_profile_prefix
+        return bool(prefix and p.startswith(prefix) and len(p) > len(prefix))
 
     def rotate_key(self, p: str, **_) -> Result:
         if p == "default":
             raise HttpError(409, "default_key_managed",
                             "The default profile's API key is the server's main API_SERVER_KEY; change it on the server.")
         self._require_profile(p)
-        if self.cfg.new_profile_sandbox and self._api_key_set(p) is False:
-            # First key for a profile, e.g. after a creation whose sandbox failed: don't let key
-            # provisioning bypass the policy. Re-applies and verifies (idempotent) before the key.
-            self._apply_sandbox(p)
+        if self.cfg.new_profile_sandbox and self._api_key_set(p) is not True:
+            # A first key (or one whose status Hermes couldn't report), e.g. after a creation whose
+            # sandbox failed: never issue it to an unsandboxed profile. Profiles in the bridge's own
+            # creation namespace are (re)sandboxed; any other profile is left untouched and refused.
+            try:
+                ok = self._sandbox_ok(p)
+            except UpstreamUnreachable:
+                ok = False
+            if not ok:
+                if not self._in_new_namespace(p):
+                    raise HttpError(409, "sandbox_required",
+                                    f"Profile '{p}' has no API key and isn't sandboxed. The bridge only changes the "
+                                    "sandbox of profiles it creates; set it on the server, then retry.")
+                self._apply_sandbox(p)
         key = secrets.token_hex(32)
         self._call("PUT", "/api/env", query={"profile": p}, body={"key": "API_SERVER_KEY", "value": key, "profile": p})
         return 200, {"profile": p, "api_key": key,
@@ -364,11 +405,31 @@ class Bridge:
             servers.append(s)
         return 200, {"servers": servers}
 
+    def _terminal_isolated(self, p: str) -> bool:
+        """Whether the profile's tools run somewhere other than this host (terminal.backend is not
+        local). Unknown counts as isolated, so host-process requests fail closed."""
+        try:
+            resp = self.dash.request("GET", "/api/config", query={"profile": p})
+        except UpstreamUnreachable:
+            return True
+        terminal = resp.body.get("terminal") if resp.status == 200 and isinstance(resp.body, dict) else None
+        return not (isinstance(terminal, dict) and terminal.get("backend") == "local")
+
+    def _refuse_host_mcp(self, p: str, what: str) -> None:
+        # Hermes runs stdio MCP servers as host processes (tools/mcp/connection.py), not inside the
+        # profile's terminal sandbox, so adding one to a sandboxed profile would undo its isolation.
+        if self._terminal_isolated(p):
+            raise HttpError(403, "host_mcp_denied",
+                            f"Profile '{p}' runs its tools in a sandbox, and {what} would run on the host outside it. "
+                            "Add a remote (URL) MCP server instead, or add this one on the server deliberately.")
+
     def mcp_add(self, p: str, body: dict, **_) -> Result:
         payload = _pick(body, {"name": str, "url": str, "command": str, "args": list, "env": dict,
                                "auth": str, "bearer_token": str})
         if not payload.get("name"):
             raise HttpError(400, "invalid_body", "name is required")
+        if payload.get("command") or not payload.get("url"):
+            self._refuse_host_mcp(p, "a local (command) MCP server")
         payload["profile"] = p
         res = self._call("POST", "/api/mcp/servers", query={"profile": p}, body=payload)
         if isinstance(res, dict):
@@ -393,6 +454,8 @@ class Bridge:
         payload = _pick(body, {"name": str, "env": dict, "enable": bool})
         if not payload.get("name"):
             raise HttpError(400, "invalid_body", "name is required")
+        # Catalog entries are typically local (command) servers; the bridge can't confirm otherwise.
+        self._refuse_host_mcp(p, "a catalog MCP server")
         payload["profile"] = p
         return 200, self._call("POST", "/api/mcp/catalog/install", query={"profile": p}, body=payload)
 

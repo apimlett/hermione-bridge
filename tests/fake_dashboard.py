@@ -41,6 +41,7 @@ class FakeHermes:
         self.souls = {"default": "You are Hermes."}
         self.config: dict[str, dict] = {}
         self.config_put_ignored = False
+        self.broken_methods: set[tuple[str, str]] = set()  # (method, path) pairs that 404
 
     # -- server plumbing
     def start(self):
@@ -81,7 +82,7 @@ class FakeHermes:
 
     # -- routes
     def route(self, method, path, q, body, token):
-        if path in self.broken:
+        if path in self.broken or (method, path) in self.broken_methods:
             return 404, {"detail": "Not Found"}
         if path.startswith("/api/") and path not in PUBLIC and token != TOKEN:
             return 401, {"detail": "Unauthorized"}

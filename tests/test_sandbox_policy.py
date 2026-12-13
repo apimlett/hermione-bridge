@@ -105,13 +105,53 @@ class SandboxPolicyTest(unittest.TestCase):
         self.assertEqual(self.upstream("PUT", "/api/config") + self.upstream("GET", "/api/config"), [])
         self.assertNotIn("sandbox", body["profile"])
 
-    def test_unscoped_clone_still_gets_the_sandbox(self):
-        # A cloned config may carry the source's backend; the policy must win over it.
+    def test_clone_is_refused_while_sandboxing(self):
+        # A clone carries the source's whole terminal section (mounts, docker args, passthrough).
         self.bridge.cfg = replace(self.bridge.cfg, allowed_profiles=None, new_profile_prefix=None)
-        self.dash.fake.config["scout"] = {"terminal": {"backend": "local"}}
-        status, _ = self.create("research", clone_from="scout")
-        self.assertEqual(status, 201)
-        self.assertEqual(self.dash.fake.config["research"]["terminal"]["backend"], "docker")
+        status, body = self.create("research", clone_from="scout")
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "clone_denied")
+        self.assertEqual(self.upstream("POST", "/api/profiles"), [])
+
+    def test_isolation_breaking_terminal_settings_fail_verification(self):
+        for key, value in (("docker_volumes", ["/:/host"]), ("docker_extra_args", ["--privileged"]),
+                           ("docker_mount_cwd_to_workspace", True), ("docker_forward_env", ["AWS_SECRET"]),
+                           ("docker_env", {"TOKEN": "x"}), ("docker_shared_container_key", "shared"),
+                           ("env_passthrough", ["GITHUB_TOKEN"]), ("credential_files", ["auth.json"])):
+            with self.subTest(key=key):
+                self.make(**SANDBOX_ENV)
+                real = self.dash.fake.route
+                def route(method, path, q, body, token, key=key, value=value, real=real):
+                    status, out = real(method, path, q, body, token)
+                    if (method, path) == ("GET", "/api/config") and status == 200:
+                        out["terminal"][key] = value
+                    return status, out
+                self.dash.fake.route = route
+                status, body = self.create()
+                self.assertEqual(status, 502)
+                self.assertEqual(body["error"]["code"], "sandbox_unverified")
+                self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
+
+    def test_failed_read_back_leaves_the_profile_unusable(self):
+        self.dash.fake.broken_methods.add(("GET", "/api/config"))
+        status, body = self.create()
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["code"], "sandbox_unverified")
+        self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
+
+    def test_unreachable_dashboard_during_sandbox_reports_the_created_profile(self):
+        from hermes_bridge.upstream import UpstreamUnreachable
+        real = self.dash.request
+        def request(method, path, **kw):
+            if path == "/api/config":
+                raise UpstreamUnreachable("connection refused")
+            return real(method, path, **kw)
+        self.dash.request = request
+        status, body = self.create()
+        self.assertEqual(status, 502)
+        self.assertEqual(body["error"]["code"], "sandbox_failed")
+        self.assertTrue(body["error"]["profile_created"])
+        self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
 
     def test_first_key_after_failed_sandbox_cannot_bypass_the_policy(self):
         self.dash.fake.broken.add("/api/config")
@@ -133,6 +173,72 @@ class SandboxPolicyTest(unittest.TestCase):
                                        {"authorization": "Bearer synthetic-test-key"}, b"")
         self.assertEqual(status, 200)
         self.assertEqual(self.upstream("PUT", "/api/config"), [])
+
+    def key(self, profile):
+        return self.bridge.handle("POST", f"/v1/profiles/{profile}/key", {},
+                                  {"authorization": "Bearer synthetic-test-key"}, b"")
+
+    def test_unknown_key_status_cannot_bypass_the_policy(self):
+        # GET /api/env failing makes the key status unknown (None): treat it as "no key yet".
+        self.dash.fake.broken.add("/api/config")
+        self.assertEqual(self.create()[0], 502)
+        self.dash.fake.broken_methods.add(("GET", "/api/env"))
+        status, body = self.key("mobile-helper")
+        self.assertEqual(status, 502)
+        self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["mobile-helper"])
+
+    def test_keyless_profile_outside_the_namespace_is_refused_untouched(self):
+        self.bridge.cfg = replace(self.bridge.cfg, allowed_profiles=("default", "ops"))
+        self.dash.fake.profiles["ops"] = {"display_name": None}
+        self.dash.fake.env["ops"] = {}
+        status, body = self.key("ops")
+        self.assertEqual(status, 409)
+        self.assertEqual(body["error"]["code"], "sandbox_required")
+        self.assertEqual(self.upstream("PUT", "/api/config"), [])
+        self.assertNotIn("API_SERVER_KEY", self.dash.fake.env["ops"])
+
+    def test_keyless_profile_sandboxed_on_the_server_gets_a_key_without_changes(self):
+        self.bridge.cfg = replace(self.bridge.cfg, allowed_profiles=("default", "ops"))
+        self.dash.fake.profiles["ops"] = {"display_name": None}
+        self.dash.fake.env["ops"] = {}
+        self.dash.fake.config["ops"] = {"terminal": {"backend": "docker", "container_cpu": 2.0, "container_memory": 4096}}
+        status, _ = self.key("ops")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.upstream("PUT", "/api/config"), [])
+
+    # -- host-run MCP servers
+    def mcp(self, profile, body, path="/mcp"):
+        import json
+        return self.bridge.handle("POST", f"/v1/profiles/{profile}{path}", {},
+                                  {"authorization": "Bearer synthetic-test-key"}, json.dumps(body).encode())
+
+    def test_sandboxed_profile_refuses_host_run_mcp_servers(self):
+        self.assertEqual(self.create()[0], 201)
+        status, body = self.mcp("mobile-helper", {"name": "files", "command": "npx", "args": ["server"]})
+        self.assertEqual(status, 403)
+        self.assertEqual(body["error"]["code"], "host_mcp_denied")
+        status, _ = self.mcp("mobile-helper", {"name": "time"}, path="/mcp-catalog/install")
+        self.assertEqual(status, 403)
+        self.assertEqual(self.upstream("POST", "/api/mcp/servers") + self.upstream("POST", "/api/mcp/catalog/install"), [])
+        self.assertEqual(self.mcp("mobile-helper", {"name": "remote", "url": "https://mcp.example.com"})[0], 201)
+
+    def test_host_profile_may_still_add_local_mcp_servers(self):
+        self.assertEqual(self.mcp("default", {"name": "files", "command": "npx"})[0], 201)
+
+    def test_unknown_terminal_backend_refuses_host_mcp(self):
+        self.dash.fake.broken_methods.add(("GET", "/api/config"))
+        self.assertEqual(self.mcp("default", {"name": "files", "command": "npx"})[0], 403)
+
+    def test_toml_policy_types_are_strict(self):
+        import tempfile
+        for snippet in ("new_profile_backend = \"docker\"\nnew_profile_cpu = true\n",
+                        "new_profile_backend = \"docker\"\nnew_profile_memory_mb = 4096.9\n",
+                        "new_profile_backend = false\n", "new_profile_backend = \"\"\n"):
+            with self.subTest(snippet=snippet), tempfile.NamedTemporaryFile("w", suffix=".toml") as f:
+                f.write("dashboard_token_file = \"/x\"\nkey_file = \"/y\"\n" + snippet)
+                f.flush()
+                with self.assertRaises(ConfigError):
+                    load(f.name, environ={})
 
     def test_status_reports_the_policy(self):
         import json

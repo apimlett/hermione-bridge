@@ -121,10 +121,18 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
             raw[key] = env[var]
     for key, kind in (("new_profile_cpu", float), ("new_profile_memory_mb", int)):
         if key in raw:
+            value = raw[key]
             try:
-                raw[key] = kind(raw[key])
+                if isinstance(value, bool):
+                    raise ValueError
+                number = float(value)
+                if kind is int and not number.is_integer():
+                    raise ValueError
+                raw[key] = kind(number)
             except (TypeError, ValueError):
-                raise ConfigError(f"{key} must be a number, got {raw[key]!r}") from None
+                raise ConfigError(f"{key} must be {'a whole' if kind is int else 'a'} number, got {value!r}") from None
+    if "new_profile_backend" in raw and not (isinstance(raw["new_profile_backend"], str) and raw["new_profile_backend"]):
+        raise ConfigError(f"new_profile_backend must be a backend name, got {raw['new_profile_backend']!r}")
     workers = raw.get("worker_observability", False)
     if isinstance(workers, str) and workers in ("true", "false"):
         workers = workers == "true"
@@ -152,5 +160,5 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
         base_path=base, dashboard_profile=str(raw.get("dashboard_profile", "default")),
         timeout=float(raw.get("timeout", 30)),
         hermes_home=Path(str(raw.get("hermes_home", "~/.hermes"))).expanduser(),
-        new_profile_backend=(str(raw["new_profile_backend"]) if raw.get("new_profile_backend") else None),
+        new_profile_backend=raw.get("new_profile_backend"),
         new_profile_cpu=raw.get("new_profile_cpu"), new_profile_memory_mb=raw.get("new_profile_memory_mb"))
