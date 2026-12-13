@@ -5,12 +5,12 @@ Agent rules are in [../AGENTS.md](../AGENTS.md). Deployment records for a specif
 ## Setup and test commands
 
 ```bash
-python3 -m unittest discover -s tests -v     # 49 tests: OK (Python 3.12)
+python3 -m unittest discover -s tests -v     # 101 tests: OK
 ```
 
 There are no runtime dependencies and no install step is needed for tests: they put `src/` on `sys.path`. Pre-existing socket and HTTP `ResourceWarning`s may print. They aren't failures.
 
-To exercise the Android client against this source, run `HERMES_BRIDGE_SRC=/path/to/hermione-bridge npm test` in the Android repository. All 149 tests pass.
+To exercise the Android client against this source, run `HERMES_BRIDGE_SRC=/path/to/hermione-bridge npm test` in the Android repository. All tests pass, including the shared Bot Chat relay test.
 
 Running locally (development only, never against production credentials):
 
@@ -61,6 +61,7 @@ PYTHONPATH=src python3 -m hermes_bridge --config <your.toml> serve
   - a first or unknown-status key is issued only to a verified sandboxed profile; profiles in the creation namespace are (re)sandboxed, others refused (`409 sandbox_required`);
   - local (command) and catalog MCP servers are refused for any profile whose terminal isn't local (`403 host_mcp_denied`), because Hermes runs them on the host;
   - `GET /v1/status` reports `policy.new_profile_sandbox`; tests in `tests/test_sandbox_policy.py`.
+- Shared Bot Chat (`shared_chat`, off by default): `GET /v1/profiles/<p>/bot-chat`, `/bot-chat/messages` and the `/bot-chat/socket` WebSocket relay to Hermes's gateway (`src/hermes_bridge/relay.py`; `gateway.py` gains `read` and `open`; `server.py` performs the upgrade). Tests in `tests/test_shared_chat.py` against the extended fake gateway. See [prd/shared-conversation.md](prd/shared-conversation.md).
 - New files: `tests/test_mobile_scope.py` (15 tests), `CLAUDE.md`, `AGENTS.md` and `docs/`.
 
 ## Verified versus unverified
@@ -75,6 +76,7 @@ PYTHONPATH=src python3 -m hermes_bridge --config <your.toml> serve
 - Any **mutation** against live data (profile creation, key rotation, job actions, toggles, installs, memory and persona writes). Only fixtures have exercised these.
 - Scoped slash-command execution through a live gateway socket.
 - Behaviour on Hermes versions other than 0.22.5.
+- The shared Bot Chat relay against a live gateway and through the real proxy (read-only probes confirmed the lookup and transcript shapes only; no turn has been relayed).
 - The artefact service: proposed only. See [prd/native-artefacts.md](prd/native-artefacts.md).
 
 ## Release blockers

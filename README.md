@@ -212,6 +212,7 @@ Environment variables, or keys in a TOML file passed with `--config` (environmen
 | `HERMES_BRIDGE_NEW_PROFILE_PREFIX` | unset | Reserved new-profile namespace, e.g. `mobile-`. Either scope setting activates mobile safety controls. |
 | `HERMES_BRIDGE_TIMEOUT` | `30` | Seconds per Hermes call. |
 | `HERMES_BRIDGE_HERMES_HOME` | `~/.hermes` | Hermes's root home, for slash commands. Profile `<p>` is `<root>/profiles/<p>`. |
+| `HERMES_BRIDGE_SHARED_CHAT` | `false` | `true` relays each profile's canonical **Bot Chat** to the app over Hermes's gateway WebSocket. It lets the bridge key run agent turns, so it's off by default. See [Shared Bot Chat](#shared-bot-chat). |
 | `HERMES_BRIDGE_NEW_PROFILE_BACKEND` | unset | Sandbox every profile the bridge creates. Only `docker`. See [Sandboxed new profiles](#sandboxed-new-profiles). |
 | `HERMES_BRIDGE_NEW_PROFILE_CPU` | Hermes default | CPU cores per new profile's container (0.25–64). Needs a backend. |
 | `HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB` | Hermes default | Memory per new profile's container (256–262144 MB). Needs a backend. |
@@ -382,6 +383,24 @@ pointing at that user's Hermes home if it isn't `~/.hermes`. Read-only sandboxin
 fine. If the home's path is very long, Hermes puts the socket under its `TMPDIR` and leaves a
 `gateway.sock.path` pointer; then the bridge must share that `/tmp` (no `PrivateTmp=true`). A named profile
 works when its own gateway runs, or when the default gateway serves it (`gateway.multiplex_profiles`).
+
+## Shared Bot Chat
+
+Hermes's API server won't run turns in a session another client owns, so a phone chatting through it gets a
+separate session from Hermes Desktop and the Webapp. Hermes's own answer is its gateway WebSocket (a
+`prompt.submit` on the shared session). With `shared_chat = true` the bridge lets the app use it for each
+profile's **Bot Chat**, the one conversation Desktop and the Webapp show:
+
+- `GET /v1/profiles/<p>/bot-chat`: the Bot Chat's id (`404 bot_chat_missing` if the profile has none yet).
+- `GET /v1/profiles/<p>/bot-chat/messages?limit=N`: its newest transcript rows (no attach, no write).
+- `GET /v1/profiles/<p>/bot-chat/socket`: a WebSocket (subprotocol `hermes-gateway-v1`). The bridge opens the
+  gateway socket as above (a ticket bound to that profile) and relays a filtered set of frames: attach to the
+  Bot Chat, send text, stream its events, answer approvals and clarifications, stop and steer. Every other
+  method, any other session, attachments, model or prompt overrides and rewinds are refused by the bridge.
+  Questions only a desktop can answer (sudo, secrets) are declined so the agent doesn't wait.
+
+All three need the bridge key and respect mobile scope. Your proxy must pass WebSocket upgrades (Tailscale
+Serve does). Design, contract and limits: [docs/prd/shared-conversation.md](docs/prd/shared-conversation.md).
 
 ## Compatibility
 

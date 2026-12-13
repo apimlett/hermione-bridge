@@ -9,9 +9,11 @@ in two steps, and so does this module:
    process running as the same OS user can connect; the peer's uid is checked both ways.
 2. A WebSocket to ``<api_origin>/api/ws`` with the ticket as a subprotocol, then one JSON-RPC call.
 
-Only ``commands.catalog`` and ``slash.exec`` are ever sent (see ``METHODS``); Hermes decides which
-commands a session may run. Nothing here listens on a port, and ``api_origin`` must be loopback.
-Standard library only: a minimal RFC 6455 client, enough for one request and its reply.
+One-shot calls send only ``commands.catalog`` and ``slash.exec`` (``METHODS``) or the read-only
+``session.list`` / ``session.transcript`` (``READ_METHODS``); Hermes decides which commands a session
+may run. :meth:`Gateway.open` hands the shared Bot Chat relay (``relay.py``) a long-lived socket, which
+filters every frame itself. Nothing here listens on a port, and ``api_origin`` must be loopback.
+Standard library only: a minimal RFC 6455 client.
 """
 from __future__ import annotations
 
@@ -24,12 +26,16 @@ import secrets
 import socket
 import stat
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
 METHODS = frozenset({"commands.catalog", "slash.exec"})
+# Stored reads that attach nothing and write nothing (gateway/session_controls.py list_sessions with a
+# title; gateway/session_stored_reads.py session.transcript).
+READ_METHODS = frozenset({"session.list", "session.transcript"})
 WS_PROTOCOL = "hermes-gateway-v1"
 TICKET_PREFIX = "hermes-gateway-ticket."
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
@@ -66,6 +72,24 @@ class Gateway:
     def call(self, profile: str, method: str, params: dict, timeout: Optional[float] = None) -> Any:
         if method not in METHODS:
             raise ValueError(f"method {method!r} is not allowed")
+        with self.open(profile, timeout) as ws:
+            return ws.rpc(method, params)
+
+    def read(self, profile: str, calls: list[tuple[str, Any]], timeout: Optional[float] = None) -> list[Any]:
+        """Stored reads on one socket; each later call may depend on the previous result:
+        ``calls`` holds ``(method, params)`` or ``(method, fn(previous_result) -> params)``."""
+        results: list[Any] = []
+        with self.open(profile, timeout) as ws:
+            for method, params in calls:
+                if method not in READ_METHODS:
+                    raise ValueError(f"method {method!r} is not allowed")
+                results.append(ws.rpc(method, params(results[-1]) if callable(params) else params))
+        return results
+
+    def open(self, profile: str, timeout: Optional[float] = None) -> "_WebSocket":
+        """A socket on the gateway serving *profile*, authenticated with a one-use ``interactive``
+        ticket bound to that profile (frames naming another profile are refused by Hermes). The
+        deadline covers discovery and the handshake; call ``persist()`` to keep it open longer."""
         deadline = time.monotonic() + (timeout or self.timeout)
         home = profile_home(self.root, profile)
         control, ident, profile_id = self._discover(home)
@@ -76,8 +100,7 @@ class Gateway:
                 or result.get("instance_id") != ident["instance_id"] or result.get("profile_id") != profile_id):
             raise GatewayUnavailable("gateway_refused_ticket", "Hermes's gateway refused to open a session for the bridge.")
         host, port = _loopback_origin(ident.get("api_origin"))
-        with _WebSocket(host, port, "/api/ws", [WS_PROTOCOL, TICKET_PREFIX + result["ticket"]], deadline) as ws:
-            return ws.rpc(method, params)
+        return _WebSocket(host, port, "/api/ws", [WS_PROTOCOL, TICKET_PREFIX + result["ticket"]], deadline)
 
     # ------------------------------------------------------------------ discovery
     def _discover(self, home: Path) -> tuple[Path, dict, str]:
@@ -199,9 +222,10 @@ def _left(deadline: float) -> float:
 class _WebSocket:
     """A client for one JSON-RPC exchange: handshake, masked text frames out, text frames in."""
 
-    def __init__(self, host: str, port: int, path: str, protocols: list[str], deadline: float):
+    def __init__(self, host: str, port: int, path: str, protocols: list[str], deadline: Optional[float]):
         self.deadline = deadline
         self._next_id = 0
+        self._send_lock = threading.Lock()
         try:
             self.sock = socket.create_connection((host, port), timeout=_left(deadline))
         except OSError:
@@ -232,9 +256,25 @@ class _WebSocket:
         return self
 
     def __exit__(self, *exc):
+        self.close()
+
+    def close(self) -> None:
         with contextlib.suppress(OSError):
             self._send(0x8, struct.pack("!H", 1000))
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
+
+    def persist(self) -> None:
+        """No deadline from now on: reads block until a message arrives or the gateway closes."""
+        self.deadline = None
+
+    def send_text(self, payload: bytes) -> None:
+        self._send(0x1, payload)
+
+    def read_message(self) -> bytes:
+        """The next text/binary message (pings answered on the way); GatewayUnavailable on close."""
+        return self._message()
 
     def rpc(self, method: str, params: dict) -> Any:
         self._next_id += 1
@@ -258,7 +298,7 @@ class _WebSocket:
     # ---- framing
     def _recv(self, n: int) -> None:
         while len(self.buf) < n:
-            self.sock.settimeout(_left(self.deadline))
+            self.sock.settimeout(None if self.deadline is None else _left(self.deadline))
             try:
                 chunk = self.sock.recv(65536)
             except socket.timeout:
@@ -290,7 +330,8 @@ class _WebSocket:
         head += bytes([0x80 | n]) if n < 126 else (bytes([0x80 | 126]) + struct.pack("!H", n) if n < 65536
                                                     else bytes([0x80 | 127]) + struct.pack("!Q", n))
         masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self.sock.sendall(head + mask + masked)
+        with self._send_lock:
+            self.sock.sendall(head + mask + masked)
 
     def _message(self) -> bytes:
         parts: list[bytes] = []

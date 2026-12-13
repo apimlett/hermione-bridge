@@ -19,6 +19,7 @@ ENV = {
     "timeout": "HERMES_BRIDGE_TIMEOUT",
     "hermes_home": "HERMES_BRIDGE_HERMES_HOME",
     "worker_observability": "HERMES_BRIDGE_WORKER_OBSERVABILITY",
+    "shared_chat": "HERMES_BRIDGE_SHARED_CHAT",
     "new_profile_backend": "HERMES_BRIDGE_NEW_PROFILE_BACKEND",
     "new_profile_cpu": "HERMES_BRIDGE_NEW_PROFILE_CPU",
     "new_profile_memory_mb": "HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB",
@@ -49,6 +50,9 @@ class Config:
     allowed_profiles: tuple[str, ...] | None = None
     new_profile_prefix: str | None = None
     worker_observability: bool = False
+    # Relay each profile's canonical "Bot Chat" over Hermes's gateway WebSocket (relay.py). Off by
+    # default: it lets the bridge key run agent turns, which it otherwise cannot.
+    shared_chat: bool = False
 
     # New-profile sandbox policy. Hermes runs a profile with no terminal.backend directly on the
     # host as the Hermes user; when set, every profile the bridge creates gets this backend and
@@ -60,6 +64,8 @@ class Config:
     def __post_init__(self) -> None:
         if type(self.worker_observability) is not bool:
             raise ConfigError("worker_observability must be a boolean")
+        if type(self.shared_chat) is not bool:
+            raise ConfigError("shared_chat must be a boolean")
         if self.new_profile_backend is not None and self.new_profile_backend not in SANDBOX_BACKENDS:
             raise ConfigError(f"new_profile_backend must be one of {', '.join(SANDBOX_BACKENDS)} "
                               f"(got {self.new_profile_backend!r})")
@@ -117,7 +123,7 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
         with open(config_file, "rb") as fh:
             raw = tomllib.load(fh)
     for key, var in ENV.items():
-        if var in env and (key in ("allowed_profiles", "new_profile_prefix", "worker_observability") or env[var]):
+        if var in env and (key in ("allowed_profiles", "new_profile_prefix", "worker_observability", "shared_chat") or env[var]):
             raw[key] = env[var]
     for key, kind in (("new_profile_cpu", float), ("new_profile_memory_mb", int)):
         if key in raw:
@@ -133,11 +139,14 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
                 raise ConfigError(f"{key} must be {'a whole' if kind is int else 'a'} number, got {value!r}") from None
     if "new_profile_backend" in raw and not (isinstance(raw["new_profile_backend"], str) and raw["new_profile_backend"]):
         raise ConfigError(f"new_profile_backend must be a backend name, got {raw['new_profile_backend']!r}")
-    workers = raw.get("worker_observability", False)
-    if isinstance(workers, str) and workers in ("true", "false"):
-        workers = workers == "true"
-    if type(workers) is not bool:
-        raise ConfigError("worker_observability must be true or false")
+    flags = {}
+    for flag in ("worker_observability", "shared_chat"):
+        value = raw.get(flag, False)
+        if isinstance(value, str) and value in ("true", "false"):
+            value = value == "true"
+        if type(value) is not bool:
+            raise ConfigError(f"{flag} must be true or false")
+        flags[flag] = value
     listen = str(raw.get("listen", "127.0.0.1:8765"))
     host, _, port = listen.rpartition(":")
     if not host or not port.isdigit():
@@ -156,7 +165,7 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
                           if isinstance(raw.get("allowed_profiles"), str)
                           else tuple(raw["allowed_profiles"]) if "allowed_profiles" in raw else None),
         new_profile_prefix=raw.get("new_profile_prefix"),
-        worker_observability=workers,
+        worker_observability=flags["worker_observability"], shared_chat=flags["shared_chat"],
         base_path=base, dashboard_profile=str(raw.get("dashboard_profile", "default")),
         timeout=float(raw.get("timeout", 30)),
         hermes_home=Path(str(raw.get("hermes_home", "~/.hermes"))).expanduser(),

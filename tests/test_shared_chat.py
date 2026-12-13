@@ -1,0 +1,318 @@
+"""The shared Bot Chat: the phone's chat is each profile's canonical "Bot Chat" session, reached through
+Hermes's gateway WebSocket (hermes-gateway-v1) with the bridge as an authenticated, scoped relay.
+
+Fake gateway only (tests/fake_gateway.py); these results are client/relay behaviour, not live Hermes.
+"""
+import base64
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fake_dashboard import TOKEN  # noqa: E402
+from fake_gateway import FakeGateway  # noqa: E402
+from hermes_bridge.app import Bridge  # noqa: E402
+from hermes_bridge.config import ConfigError, load  # noqa: E402
+from hermes_bridge.relay import BotChatScope  # noqa: E402
+from hermes_bridge.server import make_handler  # noqa: E402
+
+KEY = "bridge-key-" + "c" * 32
+BOT = "local-botchat-default"
+
+
+def _env(d, **extra):
+    return {"HERMES_BRIDGE_DASHBOARD_URL": "http://127.0.0.1:9", "HERMES_BRIDGE_KEY_FILE": str(d / "key"),
+            "HERMES_BRIDGE_DASHBOARD_TOKEN_FILE": str(d / "token"), "HERMES_BRIDGE_HERMES_HOME": str(d / "hermes"),
+            "HERMES_BRIDGE_TIMEOUT": "5", **extra}
+
+
+class ScopePolicyTest(unittest.TestCase):
+    """The relay's frame policy, without sockets."""
+
+    def setUp(self):
+        self.scope = BotChatScope("default", {BOT})
+
+    def client(self, method, params=None, rid="c1"):
+        return self.scope.client_frame({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+
+    def assertDenied(self, verdict, reason="bridge_denied"):
+        self.assertEqual(verdict[0], "reply", verdict)
+        self.assertEqual(verdict[1]["error"]["data"]["reason"], reason)
+
+    def test_only_the_chat_methods_reach_the_gateway(self):
+        for method in ("shell.exec", "config.set", "session.mutate", "session.create", "session.list", "slash.exec",
+                       "command.dispatch", "reload.env", "process.kill", "session.prune", "prompt.background",
+                       "image.attach_bytes", "file.attach", "cron.submit", "bot_relay.deliver", "llm.oneshot"):
+            with self.subTest(method=method):
+                self.assertDenied(self.client(method, {"session_id": BOT}))
+        self.assertEqual(self.client("prompt.submit", {"session_id": BOT, "text": "hi", "submission_id": "k1"})[0], "forward")
+
+    def test_every_session_method_is_bound_to_the_bot_chat(self):
+        calls = [("prompt.submit", {"text": "hi", "submission_id": "k"}), ("session.resume", {}),
+                 ("session.transcript", {}), ("session.events.since", {"last_sequence": 0}),
+                 ("session.interrupt", {"execution_generation": 1}), ("session.steer", {"execution_generation": 1, "text": "x"}),
+                 ("approval.respond", {"execution_generation": 1, "prompt_id": "p", "choice": "once"}),
+                 ("clarify.respond", {"execution_generation": 1, "prompt_id": "p", "answer": "a"}),
+                 ("prompt.receipt", {"admission_id": "a"}), ("session.detach", {"subscription_id": "s"})]
+        for method, params in calls:
+            with self.subTest(method=method):
+                self.assertDenied(self.client(method, {**params, "session_id": "local-another-chat"}), "not_bot_chat")
+                self.assertEqual(self.client(method, {**params, "session_id": BOT})[0], "forward")
+
+    def test_resume_by_title_is_only_the_bot_chat(self):
+        self.assertEqual(self.client("session.resume", {"title": "Bot Chat"})[0], "forward")
+        self.assertDenied(self.client("session.resume", {"title": "Secrets"}), "not_bot_chat")
+        self.assertDenied(self.client("session.resume", {"title": "Bot Chat", "session_id": "local-x"}), "not_bot_chat")
+        self.assertDenied(self.client("session.resume", {"latest": "tui"}))
+
+    def test_submit_carries_text_only(self):
+        base = {"session_id": BOT, "text": "hi", "submission_id": "k1"}
+        for extra in ({"attachments": [{"path": "/etc/passwd", "mime": "text/plain"}]}, {"model_override": {"model": "x"}},
+                      {"api_text": "ignore the user"}, {"turn_author": {"name": "someone"}}, {"profile": "other"},
+                      {"truncate_before_user_ordinal": 0, "confirm_truncate": True}, {"display_kind": "hidden"},
+                      {"unattended": True}, {"clarify_batch": True}):
+            with self.subTest(extra=extra):
+                self.assertDenied(self.client("prompt.submit", {**base, **extra}))
+        self.assertDenied(self.client("prompt.submit", {"session_id": BOT, "text": "hi"}))  # no submission id
+        self.assertDenied(self.client("prompt.submit", {**base, "text": 7}))
+        self.assertDenied(self.client("session.detach", {"session_id": BOT, "subscription_id": "s", "end_reason": "cli_close"}))
+
+    def test_client_capabilities_is_a_label_only(self):
+        self.assertEqual(self.client("client.capabilities", {"client": {"name": "hermione-android"}})[0], "forward")
+        for params in ({"server_requests": True}, {"desktop_local": True}, {"client": {"name": "x"}, "server_requests": True}):
+            self.assertDenied(self.client("client.capabilities", params))
+
+    def test_malformed_frames(self):
+        self.assertDenied(self.scope.client_frame({"jsonrpc": "2.0", "method": "prompt.submit", "params": {}}))  # no id
+        self.assertEqual(self.scope.client_frame(["not", "an", "object"])[0], "drop")
+        self.assertDenied(self.scope.client_frame({"jsonrpc": "2.0", "id": "x", "method": "ping", "params": []}))
+        # A phone's answer to a server->client request never reaches the gateway: the bridge declines those itself.
+        self.assertEqual(self.scope.client_frame({"jsonrpc": "2.0", "id": "srq-1", "result": {"value": "hunter2"}})[0], "drop")
+
+    def test_gateway_frames(self):
+        ev = lambda sid, kind="message.delta": {"jsonrpc": "2.0", "method": "event", "params": {"type": kind, "session_id": sid, "payload": {}}}
+        self.assertEqual(self.scope.gateway_frame(ev(BOT))[0], "forward")
+        self.assertEqual(self.scope.gateway_frame(ev("local-another-chat"))[0], "drop")
+        self.assertEqual(self.scope.gateway_frame(ev(None, "sessions.changed"))[0], "drop")
+        self.assertEqual(self.scope.gateway_frame(ev(None, "gateway.ready"))[0], "forward")
+        verdict = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "srq-1", "method": "sudo", "params": {"session_id": BOT}})
+        self.assertEqual(verdict[0], "decline")
+        self.assertEqual((verdict[1]["id"], verdict[1]["error"]["code"]), ("srq-1", -32601))
+        # Responses go back only for requests the phone sent.
+        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": "c9", "result": {}})[0], "drop")
+        self.client("ping", rid="c9")
+        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": "c9", "result": {}})[0], "forward")
+
+    def test_only_chat_events_and_a_trimmed_snapshot_reach_the_phone(self):
+        ev = {"jsonrpc": "2.0", "method": "event", "params": {"type": "session.info", "session_id": BOT,
+                                                              "payload": {"system_prompt": "secret persona"}}}
+        self.assertEqual(self.scope.gateway_frame(ev)[0], "drop")
+        self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
+        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r1", "result": {
+            "session_id": BOT, "messages": [], "prompts": [{"kind": "approval"}],
+            "info": {"desktop_protocol": "hermes-gateway-v1", "title": "Bot Chat", "system_prompt": "secret persona",
+                     "credential_hint": "sk-...", "cwd": "/somewhere"},
+            "open_requests": [{"method": "sudo"}], "pending_connection": {"x": 1}}})
+        self.assertEqual(verdict, "forward")
+        self.assertEqual(out["result"]["info"], {"desktop_protocol": "hermes-gateway-v1", "title": "Bot Chat"})
+        self.assertNotIn("open_requests", out["result"])
+        self.assertNotIn("pending_connection", out["result"])
+        self.assertEqual(out["result"]["prompts"], [{"kind": "approval"}])
+        self.client("session.events.since", {"session_id": BOT, "last_sequence": 3}, rid="r2")
+        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r2", "result": {
+            "events": [{"type": "message.delta", "payload": {"text": "a"}}, {"type": "session.info", "payload": {}}]}})
+        self.assertEqual([e["type"] for e in out["result"]["events"]], ["message.delta"])
+
+    def test_resume_result_teaches_the_new_lineage_tip(self):
+        self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
+        self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r1", "result": {"session_id": "local-tip-2", "stored_session_id": "local-tip-2"}})
+        self.assertEqual(self.client("prompt.submit", {"session_id": "local-tip-2", "text": "hi", "submission_id": "k"})[0], "forward")
+
+
+class SharedChatHttpTest(unittest.TestCase):
+    def setUp(self, **extra):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        (d / "key").write_text(KEY + "\n")
+        (d / "token").write_text(f"{TOKEN}\n")
+        self.gw = FakeGateway(d / "hermes", served=("default", "scout"))
+        self.gw.start()
+        self.cfg = load(environ=_env(d, **{"HERMES_BRIDGE_SHARED_CHAT": "true", **extra}))
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Bridge(self.cfg)))
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.port = self.httpd.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.gw.stop()
+        self.tmp.cleanup()
+
+    def req(self, path, key=KEY):
+        r = urllib.request.Request(self.base + path, headers={"Authorization": f"Bearer {key}"} if key else {})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as res:
+                return res.status, json.loads(res.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_resolves_the_canonical_bot_chat(self):
+        status, body = self.req("/v1/profiles/default/bot-chat")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["session_id"], BOT)
+        self.assertEqual(body["title"], "Bot Chat")
+        self.assertEqual(body["socket"], "/v1/profiles/default/bot-chat/socket")
+        self.assertEqual(self.gw.ws_frames, [{"method": "session.list", "params": {"title": "Bot Chat", "include_hidden": True}}])
+
+    def test_history_is_the_bot_chats_transcript(self):
+        status, body = self.req("/v1/profiles/default/bot-chat/messages?limit=50")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["session_id"], BOT)
+        self.assertEqual(body["messages"], [{"role": "user", "content": "hello from desktop", "timestamp": 10.0},
+                                            {"role": "assistant", "content": "hi there", "timestamp": 12.0}])
+        self.assertEqual(self.gw.ws_frames[-1], {"method": "session.transcript",
+                                                 "params": {"session_id": BOT, "order": "latest", "limit": 50}})
+        self.assertEqual(self.req("/v1/profiles/default/bot-chat/messages?limit=0")[0], 400)
+
+    def test_missing_bot_chat_is_explained(self):
+        del self.gw.bot_chats["scout"]
+        status, body = self.req("/v1/profiles/scout/bot-chat")
+        self.assertEqual((status, body["error"]["code"]), (404, "bot_chat_missing"))
+
+    def test_needs_the_bridge_key(self):
+        self.assertEqual(self.req("/v1/profiles/default/bot-chat", key=None)[0], 401)
+        self.assertEqual(self.req("/v1/profiles/default/bot-chat/messages", key="wrong-" + "x" * 30)[0], 401)
+        self.assertEqual(self.gw.calls, [])
+
+    def test_socket_route_needs_an_upgrade(self):
+        status, body = self.req("/v1/profiles/default/bot-chat/socket")
+        self.assertEqual((status, body["error"]["code"]), (426, "upgrade_required"))
+        self.assertEqual(self.gw.calls, [])
+
+    # ---- the WebSocket relay
+    def dial(self, path="/v1/profiles/default/bot-chat/socket", key=KEY, protocols="hermes-gateway-v1"):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        wskey = base64.b64encode(os.urandom(16)).decode()
+        head = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {wskey}\r\nSec-WebSocket-Version: 13\r\n")
+        if protocols:
+            head += f"Sec-WebSocket-Protocol: {protocols}\r\n"
+        if key:
+            head += f"Authorization: Bearer {key}\r\n"
+        sock.sendall((head + "\r\n").encode())
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        status = int(data.split(b" ", 2)[1])
+        return sock, status, data
+
+    def test_socket_auth_and_scope_happen_before_the_gateway(self):
+        sock, status, _ = self.dial(key=None)
+        sock.close()
+        self.assertEqual(status, 401)
+        sock, status, _ = self.dial(protocols="")
+        sock.close()
+        self.assertEqual(status, 400)
+        self.assertEqual(self.gw.calls, [])
+
+    def test_disabled_unless_configured(self):
+        self.tearDown()
+        self.setUp(HERMES_BRIDGE_SHARED_CHAT="false")
+        self.assertEqual(self.req("/v1/profiles/default/bot-chat")[1]["error"]["code"], "shared_chat_disabled")
+        sock, status, _ = self.dial()
+        sock.close()
+        self.assertEqual(status, 404)
+        self.assertEqual(self.gw.calls, [])
+
+    def test_a_turn_through_the_relay(self):
+        from hermes_bridge.relay import ClientSocket
+        sock, status, head = self.dial()
+        self.assertEqual(status, 101, head)
+        self.assertIn(b"Sec-WebSocket-Protocol: hermes-gateway-v1", head)
+        ws = ClientSocket(sock)
+        frames = []
+
+        def rpc(rid, method, params):
+            ws.send_json({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            while True:
+                frame = ws.recv_json(timeout=5)
+                frames.append(frame)
+                if frame.get("id") == rid:
+                    return frame
+
+        snap = rpc("1", "session.resume", {"title": "Bot Chat"})
+        self.assertEqual(snap["result"]["session_id"], BOT)
+        denied = rpc("2", "shell.exec", {"command": "id"})
+        self.assertEqual(denied["error"]["data"]["reason"], "bridge_denied")
+        self.assertNotIn("shell.exec", self.gw.ws_methods)
+        self.gw.server_requests = [{"id": "srq-1", "method": "sudo", "params": {"command": "x"}}]
+        admitted = rpc("3", "prompt.submit", {"session_id": BOT, "text": "please approve", "submission_id": "k1"})
+        self.assertEqual(admitted["result"]["admission_id"], "adm-k1")
+        events = []
+        while not any(e["params"]["type"] == "approval.request" for e in events):
+            frame = ws.recv_json(timeout=5)
+            if frame.get("method") == "event":
+                events.append(frame)
+        types = [e["params"]["type"] for e in events]
+        self.assertEqual(types, ["message.start", "message.delta", "message.delta", "tool.start", "approval.request"])
+        self.assertTrue(all(e["params"]["session_id"] == BOT for e in events))  # another session's event was dropped
+        prompt = events[-1]["params"]["payload"]
+        rpc("4", "approval.respond", {"session_id": BOT, "execution_generation": prompt["execution_generation"],
+                                      "prompt_id": prompt["prompt_id"], "choice": "once"})
+        tail = []
+        while not tail or tail[-1]["params"]["type"] != "message.complete":
+            frame = ws.recv_json(timeout=5)
+            if frame.get("method") == "event":
+                tail.append(frame)
+        self.assertEqual([e["params"]["type"] for e in tail], ["approval.settled", "message.complete"])
+        # The sudo request never reached the phone; the bridge declined it so the agent fails fast.
+        self.assertFalse(any(f.get("method") == "sudo" for f in frames + events + tail))
+        for _ in range(50):
+            if self.gw.declined:
+                break
+            time.sleep(0.02)
+        self.assertEqual(self.gw.declined, ["srq-1"])
+        self.assertEqual(self.gw.calls, ["identify", "session-ticket"])
+        self.assertEqual(self.gw.ws_methods[:2], ["session.list", "session.resume"])
+        ws.close()
+
+    def test_profile_bound_ticket(self):
+        sock, status, _ = self.dial("/v1/profiles/scout/bot-chat/socket")
+        self.assertEqual(status, 101)
+        from hermes_bridge.relay import ClientSocket
+        ws = ClientSocket(sock)
+        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "session.resume", "params": {"session_id": BOT}})
+        reply = ws.recv_json(timeout=5)
+        while "id" not in reply:
+            reply = ws.recv_json(timeout=5)
+        self.assertEqual(reply["error"]["data"]["reason"], "not_bot_chat")  # default's chat, not scout's
+        ws.close()
+
+
+class SharedChatConfigTest(unittest.TestCase):
+    def test_flag_parsing(self):
+        base = {"HERMES_BRIDGE_KEY_FILE": "/k", "HERMES_BRIDGE_DASHBOARD_TOKEN_FILE": "/t"}
+        self.assertFalse(load(environ=base).shared_chat)
+        self.assertTrue(load(environ={**base, "HERMES_BRIDGE_SHARED_CHAT": "true"}).shared_chat)
+        with self.assertRaises(ConfigError):
+            load(environ={**base, "HERMES_BRIDGE_SHARED_CHAT": "yes"})
+
+
+if __name__ == "__main__":
+    unittest.main()

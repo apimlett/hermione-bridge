@@ -2,8 +2,10 @@
 any other path is a 404 that never touches the dashboard (no generic proxying).
 
 Slash commands go to Hermes's gateway instead (gateway.py), and only as commands.catalog and
-slash.exec. Never forwarded: terminal/PTY, files, /api/env reads (only API_SERVER_KEY's is_set flag is
-read internally), /api/env/reveal, config writes, backups, credentials, webhooks, OAuth, chat.
+slash.exec. With ``shared_chat`` on, each profile's canonical "Bot Chat" is also reachable: read-only
+lookups and history, and a filtered WebSocket relay to Hermes's gateway (relay.py). Never forwarded:
+terminal/PTY, files, /api/env reads (only API_SERVER_KEY's is_set flag is read internally),
+/api/env/reveal, config writes, backups, credentials, webhooks, OAuth.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from typing import Any, Callable, Optional
 from . import TESTED_HERMES, __version__
 from .config import Config, ConfigError
 from .gateway import Gateway, GatewayRefused, GatewayUnavailable
+from .relay import BOT_CHAT_TITLE, BotChatScope, Relay, handshake_problem
 from .upstream import Dashboard, UpstreamResponse, UpstreamUnreachable, quote
 
 log = logging.getLogger("hermes_bridge")
@@ -96,6 +99,11 @@ class Bridge:
         # dashboard), so these don't depend on the dashboard compatibility probes.
         r("GET", P + r"/commands", self.commands_catalog, gate=False)
         r("POST", P + r"/commands/run", self.commands_run, gate=False)
+        # The shared conversation: the profile's canonical Bot Chat, the same session Desktop and the
+        # Webapp show, through Hermes's gateway (not the dashboard, not the API server).
+        r("GET", P + r"/bot-chat", self.bot_chat, gate=False)
+        r("GET", P + r"/bot-chat/messages", self.bot_chat_messages, gate=False)
+        r("GET", P + r"/bot-chat/socket", self.bot_chat_socket, gate=False)
 
     def _route(self, method: str, pattern: str, fn: Callable[..., Result], auth: bool = True, gate: bool = True) -> None:
         self.routes.append((method, re.compile("^" + pattern + "$"), fn, auth, gate and auth))
@@ -154,7 +162,7 @@ class Bridge:
                     raise HttpError(403, "profile_denied", "New profiles must use the configured mobile prefix and a nonempty suffix.")
             if gate:
                 self._ensure_compatible()
-            return fn(query=query, body=parsed_body, **params)
+            return fn(query=query, body=parsed_body, headers=headers, **params)
         if allowed:
             raise HttpError(405, "method_not_allowed", f"{method} is not allowed on {path}")
         raise HttpError(404, "not_found", "No such bridge endpoint.")
@@ -685,6 +693,95 @@ class Bridge:
         if result.get("type") == "send" and isinstance(result.get("message"), str):
             return 200, {"type": "send", "message": result["message"]}
         return 200, {"type": "exec", "output": str(result.get("output") or "")}
+
+
+    # ------------------------------------------------------------------ shared Bot Chat
+    def _shared_chat_enabled(self) -> None:
+        if not self.cfg.shared_chat:
+            raise HttpError(404, "shared_chat_disabled",
+                            "This bridge doesn't relay the shared Bot Chat (shared_chat is off); the app keeps "
+                            "using the API server.")
+
+    @staticmethod
+    def _bot_chat_row(listing: Any) -> dict:
+        rows = listing.get("sessions") if isinstance(listing, dict) else None
+        for row in rows or []:
+            if isinstance(row, dict) and isinstance(row.get("session_id"), str) and row.get("title") == BOT_CHAT_TITLE:
+                return row
+        raise HttpError(404, "bot_chat_missing",
+                        "This profile has no Bot Chat yet. Open the agent once in Hermes Desktop or the Webapp "
+                        "(or run `hermes -p <profile> chat -c \"Bot Chat\" --create-if-missing` on the server).")
+
+    def _gateway_read(self, p: str, calls: list) -> list:
+        try:
+            return self.gateway.read(p, calls)
+        except GatewayUnavailable as e:
+            log.warning("gateway unavailable for profile %s: %s (%s)", p, e.code, e)
+            raise HttpError(503, "chat_unavailable", str(e), reason=e.code) from None
+        except GatewayRefused as e:
+            raise HttpError(502, f"hermes_{e.reason}", f"Hermes refused the request ({e.reason}).", reason=e.reason) from None
+
+    _LOOKUP = ("session.list", {"title": BOT_CHAT_TITLE, "include_hidden": True})
+
+    def bot_chat(self, p: str, **_) -> Result:
+        self._shared_chat_enabled()
+        row = self._bot_chat_row(self._gateway_read(p, [self._LOOKUP])[0])
+        return 200, {"session_id": row["session_id"], "id": row.get("id") or row["session_id"], "title": BOT_CHAT_TITLE,
+                     "message_count": row.get("message_count"), "running": bool(row.get("running")),
+                     "transport": "hermes-gateway-v1", "socket": f"/v1/profiles/{p}/bot-chat/socket"}
+
+    def bot_chat_messages(self, p: str, query: dict, **_) -> Result:
+        """The newest ``limit`` transcript rows (``session.transcript`` order latest: no attach, no
+        write), oldest first, as {role, content, timestamp} for user and assistant rows only."""
+        self._shared_chat_enabled()
+        raw = query.get("limit", "200")
+        if not raw.isdigit() or not 1 <= int(raw) <= 500:
+            raise HttpError(400, "invalid_limit", "limit must be a number from 1 to 500")
+        rows: dict = {}
+
+        def transcript(listing):
+            rows["chat"] = self._bot_chat_row(listing)
+            return {"session_id": rows["chat"]["session_id"], "order": "latest", "limit": int(raw)}
+        _, page = self._gateway_read(p, [self._LOOKUP, ("session.transcript", transcript)])
+        items = page.get("rows") if isinstance(page, dict) else None
+        out = []
+        for row in items or []:
+            if (not isinstance(row, dict) or row.get("row_kind", "message") != "message"
+                    or row.get("role") not in ("user", "assistant") or not isinstance(row.get("text"), str)):
+                continue
+            out.append({"role": row["role"], "content": row["text"], "timestamp": row.get("timestamp")})
+        out.sort(key=lambda m: m["timestamp"] if isinstance(m["timestamp"], (int, float)) else 0)
+        return 200, {"session_id": rows["chat"]["session_id"], "messages": out,
+                     "more": bool(isinstance(page, dict) and page.get("next_cursor"))}
+
+    def bot_chat_socket(self, p: str, headers: dict, **_) -> Result:
+        """Upgrade to the relay (server.py writes the 101 and runs it). Auth, profile scope and the
+        handshake are checked before Hermes's gateway is touched."""
+        self._shared_chat_enabled()
+        problem = handshake_problem(headers)
+        if problem == "upgrade_required":
+            raise HttpError(426, "upgrade_required", "This endpoint is a WebSocket (hermes-gateway-v1).")
+        if problem:
+            raise HttpError(400, problem, "Send a WebSocket upgrade offering exactly the hermes-gateway-v1 protocol.")
+        try:
+            upstream = self.gateway.open(p)
+        except GatewayUnavailable as e:
+            log.warning("gateway unavailable for profile %s: %s (%s)", p, e.code, e)
+            raise HttpError(503, "chat_unavailable", str(e), reason=e.code) from None
+        try:
+            row = self._bot_chat_row(upstream.rpc(*self._LOOKUP))
+        except GatewayRefused as e:
+            upstream.close()
+            raise HttpError(502, f"hermes_{e.reason}", f"Hermes refused the lookup ({e.reason}).") from None
+        except GatewayUnavailable as e:
+            upstream.close()
+            raise HttpError(503, "chat_unavailable", str(e), reason=e.code) from None
+        except BaseException:
+            upstream.close()
+            raise
+        upstream.persist()
+        ids = {row["session_id"]} | ({row["id"]} if isinstance(row.get("id"), str) else set())
+        return 101, Relay(BotChatScope(p, ids), upstream)
 
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$")
