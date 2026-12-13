@@ -41,6 +41,12 @@ class FakeGateway:
         self.ws_frames = []  # every request frame the gateway received (method + params)
         self.declined = []   # ids of server->client requests a client answered with an error
         self.server_requests = []  # server->client requests to send right after the next prompt.submit
+        # Every attached connection, so another surface's turn (push_foreign_turn) reaches each viewer
+        # of the session, as the gateway's event fanout does (gateway/session_events.py).
+        self.conns = []
+        self.foreign = None  # (session_id, generation, admission_id) of another surface's running turn
+        self.seq = 100
+        self.ring = []  # every session event pushed by push_foreign_turn, for session.events.since
 
     def homes(self):
         return [self.root if p == "default" else self.root / "profiles" / p for p in self.served]
@@ -117,7 +123,9 @@ class FakeGateway:
             sock.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             return
         self.tickets.discard(tickets[0])  # single use
-        conn = {"profile": self._profile_of(self.ticket_profiles.get(tickets[0])), "subscribed": set(), "turn": None}
+        conn = {"profile": self._profile_of(self.ticket_profiles.get(tickets[0])), "subscribed": set(), "turn": None,
+                "sock": sock, "lock": threading.Lock()}
+        self.conns.append(conn)
         accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + GUID).encode()).digest()).decode()
         sock.sendall(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       f"Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: hermes-gateway-v1\r\n\r\n").encode())
@@ -134,14 +142,69 @@ class FakeGateway:
                 continue
             self.ws_methods.append(req["method"])
             self.ws_frames.append({"method": req["method"], "params": req.get("params")})
-            _send(sock, json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "noise"}}))
             conn["after"] = []
             answer = self._session_answer(conn, req["method"], req.get("params") or {})
             if answer is None:
                 answer = self._answer(req["method"], req["params"])
-            _send(sock, json.dumps({"jsonrpc": "2.0", "id": req["id"], **answer}), split=True)
-            for frame in conn["after"]:
-                _send(sock, json.dumps(frame))
+            with conn["lock"]:
+                _send(sock, json.dumps({"jsonrpc": "2.0", "method": "event", "params": {"type": "noise"}}))
+                _send(sock, json.dumps({"jsonrpc": "2.0", "id": req["id"], **answer}), split=True)
+                for frame in conn["after"]:
+                    _send(sock, json.dumps(frame))
+            for frame in conn.pop("broadcast", []):
+                self._broadcast(conn["profile"], frame)
+
+    def _broadcast(self, profile, params):
+        """One session event to every connection of *profile* attached to the session (the fanout)."""
+        frame = json.dumps({"jsonrpc": "2.0", "method": "event", "params": params})
+        for conn in list(self.conns):
+            if conn["profile"] == profile and params.get("session_id") in conn["subscribed"]:
+                try:
+                    with conn["lock"]:
+                        _send(conn["sock"], frame)
+                except OSError:
+                    pass
+
+    def _stamped(self, kind, payload, sid, **stamp):
+        self.seq += 1
+        params = {"type": kind, "session_id": sid, "payload": payload, "replay_epoch": "e1", "seq": self.seq, **stamp}
+        self.ring.append(params)
+        return params
+
+    def push_foreign_turn(self, profile="default", text="hello from the desktop", approval=True, finish=False):
+        """Another surface (Desktop) sends a turn into the profile's Bot Chat: its pending row is published
+        (session.info, gateway/session_authority.py _publish_pending, with the inventory keys a
+        publish_local_session_info frame also carries), then its execution frames stream, stamped with
+        its admission id and generation (SessionEvents.publish)."""
+        sid, gen, adm = self.bot_chats[profile], 6, "adm-desktop-1"
+        self.foreign = (sid, gen, adm)
+        self.foreign_open = {"pending": [], "prompts": []}
+        stamp = {"execution_generation": gen, "admission_id": adm, "authority_epoch": 1}
+        row = {"admission_id": adm, "input_id": "desktop-sub-1", "text": text, "status": "started", "outcome": None,
+               "execution_generation": gen, "sequence": 9, "authority_epoch": 1, "ref": {"profile_id": "p", "session_id": sid},
+               "controls": [], "steering": False, "client": {"name": "hermes-desktop", "kind": "desktop"},
+               "automation": False, "display_kind": None}
+        frames = [self._stamped("session.info", {"stored_session_id": sid, "pending": [row], "running": True,
+                                                 "execution_generation": gen, "revision": 3, "queue_held": False,
+                                                 "desktop_protocol": "hermes-gateway-v1", "system_prompt": "SECRET PERSONA",
+                                                 "tools": ["terminal"], "credential_hint": "sk-...", "cwd": "/srv/x"}, sid),
+                  self._stamped("message.start", {"turn_id": "turn-d1"}, sid, **stamp),
+                  self._stamped("message.delta", {"text": "Desk", "turn_id": "turn-d1"}, sid, **stamp),
+                  self._stamped("tool.start", {"tool_id": "d1", "name": "terminal", "preview": "make"}, sid, **stamp),
+                  self._stamped("tool.complete", {"tool_id": "d1", "name": "terminal", "summary": "ok"}, sid, **stamp),
+                  self._stamped("message.delta", {"text": "top", "turn_id": "turn-d1"}, sid, **stamp)]
+        if approval:
+            frames.append(self._stamped("approval.request", {"kind": "approval", "prompt_id": "p-desk",
+                                                             "execution_generation": gen, "command": "make deploy",
+                                                             "description": "", "choices": ["once", "deny"]}, sid, **stamp))
+        self.foreign_open = {"pending": [{k: v for k, v in row.items()}], "prompts": [
+            {"kind": "approval", "prompt_id": "p-desk", "execution_generation": gen, "command": "make deploy",
+             "description": "", "choices": ["once", "deny"]}] if approval else []}
+        if finish:
+            self.foreign, self.foreign_open = None, {"pending": [], "prompts": []}
+            frames.append(self._stamped("message.complete", {"text": "Desktop", "status": "complete"}, sid, **stamp))
+        for params in frames:
+            self._broadcast(profile, params)
 
     def _profile_of(self, profile_id):
         for name, home in zip(self.served, self.homes()):
@@ -155,9 +218,8 @@ class FakeGateway:
         def refuse(reason):
             return {"error": {"code": 4001, "message": reason, "data": {"reason": reason}}}
 
-        def event(kind, payload, sid, **stamp):
-            return {"jsonrpc": "2.0", "method": "event",
-                    "params": {"type": kind, "session_id": sid, "payload": payload, "replay_epoch": "e1", **stamp}}
+        def event(kind, payload, sid, seq=None, **stamp):  # sequenced like every other session frame
+            return {"jsonrpc": "2.0", "method": "event", "params": self._stamped(kind, payload, sid, **stamp)}
 
         bot = self.bot_chats.get(conn["profile"])
         if method == "session.list":
@@ -179,10 +241,12 @@ class FakeGateway:
             if not target or target != bot:
                 return refuse("not_found")
             conn["subscribed"].add(target)
+            live = getattr(self, "foreign_open", None) or {"pending": [], "prompts": []}
             return {"result": {"session_id": target, "stored_session_id": target, "messages": [
-                {"role": "user", "text": "hello from desktop", "timestamp": 10.0}], "message_count": 1, "running": False,
-                "authority_epoch": 1, "replay_epoch": "e1", "last_sequence": 0, "subscription_id": "sub-1", "revision": 1,
-                "execution_generation": 4, "pending": [], "prompts": [], "info": {"desktop_protocol": "hermes-gateway-v1"}}}
+                {"role": "user", "text": "hello from desktop", "timestamp": 10.0}], "message_count": 1,
+                "running": bool(self.foreign), "authority_epoch": 1, "replay_epoch": "e1", "last_sequence": self.seq,
+                "subscription_id": "sub-1", "revision": 1, "execution_generation": self.foreign[1] if self.foreign else 4,
+                "pending": live["pending"], "prompts": live["prompts"], "info": {"desktop_protocol": "hermes-gateway-v1"}}}
         if method == "prompt.submit":
             sid = params.get("session_id")
             if sid not in conn["subscribed"]:
@@ -207,6 +271,22 @@ class FakeGateway:
             conn["after"] = after
             return {"result": {"admission_id": adm, "ref": {"profile_id": "p", "session_id": sid}, "sequence": 1,
                                "status": "started", "outcome": None, "authority_epoch": 1, "execution_generation": gen}}
+        if method in ("approval.respond", "clarify.respond") and self.foreign \
+                and params.get("execution_generation") == self.foreign[1]:
+            sid, gen, adm = self.foreign
+            stamp = {"execution_generation": gen, "admission_id": adm}
+            conn["broadcast"] = [self._stamped(method.split(".")[0] + ".settled", {"prompt_id": params.get("prompt_id"),
+                                                                                  "execution_generation": gen}, sid, **stamp),
+                                 self._stamped("message.complete", {"text": "Desktop done", "status": "complete"}, sid, **stamp)]
+            self.foreign, self.foreign_open = None, {"pending": [], "prompts": []}
+            return {"result": {"status": "resolved"}}
+        if method == "session.events.since":
+            last = params.get("last_sequence", 0)
+            if params.get("replay_epoch") not in (None, "e1"):
+                return {"result": {"events": [], "snapshot_required": True, "truncated": True, "replay_epoch": "e1",
+                                   "latest_seq": self.seq}}
+            return {"result": {"events": [e for e in self.ring if e["seq"] > last], "snapshot_required": False,
+                               "truncated": False, "replay_epoch": "e1", "latest_seq": self.seq}}
         if method in ("approval.respond", "clarify.respond"):
             if not conn["turn"] or params.get("execution_generation") != conn["turn"][1]:
                 return refuse("stale_generation")

@@ -117,7 +117,10 @@ class ScopePolicyTest(unittest.TestCase):
     def test_only_chat_events_and_a_trimmed_snapshot_reach_the_phone(self):
         ev = {"jsonrpc": "2.0", "method": "event", "params": {"type": "session.info", "session_id": BOT,
                                                               "payload": {"system_prompt": "secret persona"}}}
-        self.assertEqual(self.scope.gateway_frame(ev)[0], "drop")
+        verdict, out = self.scope.gateway_frame(ev)
+        assert out is not None
+        self.assertEqual((verdict, out["params"]["payload"]), ("forward", {}))  # inventory stripped
+        self.assertEqual(self.scope.gateway_frame({**ev, "params": {**ev["params"], "type": "preview.updated"}})[0], "drop")
         self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
         verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r1", "result": {
             "session_id": BOT, "messages": [], "prompts": [{"kind": "approval"}],
@@ -131,8 +134,43 @@ class ScopePolicyTest(unittest.TestCase):
         self.assertEqual(out["result"]["prompts"], [{"kind": "approval"}])
         self.client("session.events.since", {"session_id": BOT, "last_sequence": 3}, rid="r2")
         verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r2", "result": {
-            "events": [{"type": "message.delta", "payload": {"text": "a"}}, {"type": "session.info", "payload": {}}]}})
-        self.assertEqual([e["type"] for e in out["result"]["events"]], ["message.delta"])
+            "events": [{"type": "message.delta", "payload": {"text": "a"}}, {"type": "session.info", "payload": {"system_prompt": "secret persona"}}]}})
+        self.assertEqual(out["result"]["events"], [{"type": "message.delta", "payload": {"text": "a"}},
+                                                   {"type": "session.info", "payload": {}}])  # replayed info trimmed too
+
+    def test_pending_rows_reach_the_phone_without_the_inventory(self):
+        """session.info carries the pending admission rows another surface's turn is recognised by
+        (gateway/session_authority.py _publish_pending); its inventory keys stay on the server."""
+        row = {"admission_id": "a1", "input_id": "s1", "text": "hi", "status": "started", "outcome": None,
+               "execution_generation": 6, "sequence": 9, "client": {"name": "hermes-desktop", "kind": "desktop"},
+               "automation": False, "display_kind": None, "controls": ["steer"], "steering": False,
+               "ref": {"profile_id": "/srv/hermes", "session_id": BOT}, "authority_epoch": 1, "secret_field": "x"}
+        ev = {"jsonrpc": "2.0", "method": "event", "params": {"type": "session.info", "session_id": BOT, "seq": 4,
+              "payload": {"stored_session_id": BOT, "pending": [row], "running": True, "execution_generation": 6,
+                          "queue_held": False, "revision": 3, "desktop_protocol": "hermes-gateway-v1",
+                          "system_prompt": "SECRET", "tools": ["terminal"], "credential_hint": "sk", "cwd": "/srv"}}}
+        verdict, out = self.scope.gateway_frame(ev)
+        self.assertEqual(verdict, "forward")
+        payload = out["params"]["payload"]
+        self.assertEqual(set(payload), {"stored_session_id", "pending", "running", "execution_generation", "queue_held",
+                                        "revision", "desktop_protocol"})
+        self.assertEqual(payload["pending"], [{k: row[k] for k in ("admission_id", "input_id", "text", "status", "outcome",
+                                                                     "execution_generation", "sequence", "client",
+                                                                     "automation", "display_kind", "steering")}])
+        self.assertEqual(out["params"]["seq"], 4)
+        # An inventory-only session.info still passes as an (empty) marker, so sequence numbers stay contiguous.
+        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "method": "event", "params": {
+            "type": "session.info", "session_id": BOT, "seq": 5, "payload": {"system_prompt": "SECRET", "tools": []}}})
+        self.assertEqual((verdict, out["params"]["payload"]), ("forward", {}))
+        # Resume snapshots get the same row trim.
+        self.client("session.resume", {"title": "Bot Chat"}, rid="r3")
+        _, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r3", "result": {"session_id": BOT, "pending": [row]}})
+        self.assertNotIn("secret_field", out["result"]["pending"][0])
+        self.assertNotIn("ref", out["result"]["pending"][0])
+
+    def test_client_label_may_name_the_mobile_kind(self):
+        self.assertEqual(self.client("client.capabilities", {"client": {"name": "hermione-android", "kind": "mobile"}})[0], "forward")
+        self.assertDenied(self.client("client.capabilities", {"client": {"name": "x", "kind": "mobile", "device": "y"}}))
 
     def test_resume_result_teaches_the_new_lineage_tip(self):
         self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
@@ -181,8 +219,9 @@ class SharedChatHttpTest(unittest.TestCase):
         status, body = self.req("/v1/profiles/default/bot-chat/messages?limit=50")
         self.assertEqual(status, 200, body)
         self.assertEqual(body["session_id"], BOT)
-        self.assertEqual(body["messages"], [{"role": "user", "content": "hello from desktop", "timestamp": 10.0},
-                                            {"role": "assistant", "content": "hi there", "timestamp": 12.0}])
+        # Each row keeps its transcript id, so the app can merge history with live turns without duplicates.
+        self.assertEqual(body["messages"], [{"id": 1, "role": "user", "content": "hello from desktop", "timestamp": 10.0},
+                                            {"id": 2, "role": "assistant", "content": "hi there", "timestamp": 12.0}])
         self.assertEqual(self.gw.ws_frames[-1], {"method": "session.transcript",
                                                  "params": {"session_id": BOT, "order": "latest", "limit": 50}})
         self.assertEqual(self.req("/v1/profiles/default/bot-chat/messages?limit=0")[0], 400)
@@ -290,6 +329,49 @@ class SharedChatHttpTest(unittest.TestCase):
         self.assertEqual(self.gw.declined, ["srq-1"])
         self.assertEqual(self.gw.calls, ["identify", "session-ticket"])
         self.assertEqual(self.gw.ws_methods[:2], ["session.list", "session.resume"])
+        ws.close()
+
+    def test_another_surfaces_turn_is_mirrored_live_and_its_approval_answered_from_the_phone(self):
+        from hermes_bridge.relay import ClientSocket
+        sock, status, _ = self.dial()
+        self.assertEqual(status, 101)
+        ws = ClientSocket(sock)
+        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "session.resume", "params": {"session_id": BOT}})
+        while ws.recv_json(timeout=5).get("id") != "1":
+            pass
+        self.gw.push_foreign_turn()  # Desktop sends a turn into the same Bot Chat
+        events = []
+        while not events or events[-1]["type"] != "approval.request":
+            frame = ws.recv_json(timeout=5)
+            if frame.get("method") == "event":
+                events.append(frame["params"])
+        self.assertEqual([e["type"] for e in events],
+                         ["session.info", "message.start", "message.delta", "tool.start", "tool.complete", "message.delta",
+                          "approval.request"])
+        info = events[0]["payload"]
+        self.assertEqual(info["pending"][0]["text"], "hello from the desktop")
+        self.assertEqual(info["pending"][0]["client"], {"name": "hermes-desktop", "kind": "desktop"})
+        for leaked in ("system_prompt", "tools", "credential_hint", "cwd"):
+            self.assertNotIn(leaked, info)
+        self.assertTrue(all(e.get("admission_id") == "adm-desktop-1" for e in events[1:]))
+        prompt = events[-1]["payload"]
+        ws.send_json({"jsonrpc": "2.0", "id": "2", "method": "approval.respond", "params": {
+            "session_id": BOT, "execution_generation": prompt["execution_generation"], "prompt_id": prompt["prompt_id"],
+            "choice": "once"}})
+        tail = []
+        while not tail or tail[-1].get("params", {}).get("type") != "message.complete":
+            tail.append(ws.recv_json(timeout=5))
+        self.assertEqual(next(f for f in tail if f.get("id") == "2")["result"], {"status": "resolved"})
+        self.assertEqual([f["params"]["type"] for f in tail if f.get("method") == "event"], ["approval.settled", "message.complete"])
+        # A reconnecting phone catches up by sequence number from the gateway's replay ring.
+        ws.send_json({"jsonrpc": "2.0", "id": "3", "method": "session.events.since", "params": {
+            "session_id": BOT, "last_sequence": events[2]["seq"], "replay_epoch": "e1"}})
+        reply = ws.recv_json(timeout=5)
+        while reply.get("id") != "3":
+            reply = ws.recv_json(timeout=5)
+        replayed = reply["result"]["events"]
+        self.assertEqual(replayed[0]["type"], "tool.start")
+        self.assertNotIn("system_prompt", json.dumps(reply))
         ws.close()
 
     def test_profile_bound_ticket(self):

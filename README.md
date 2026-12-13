@@ -395,7 +395,7 @@ profile's **Bot Chat**, the one conversation Desktop and the Webapp show:
 - `GET /v1/profiles/<p>/bot-chat/messages?limit=N`: its newest transcript rows (no attach, no write).
 - `GET /v1/profiles/<p>/bot-chat/socket`: a WebSocket (subprotocol `hermes-gateway-v1`). The bridge opens the
   gateway socket as above (a ticket bound to that profile) and relays a filtered set of frames: attach to the
-  Bot Chat, send text, stream its events, answer approvals and clarifications, stop and steer. Every other
+  Bot Chat, send text, stream its events (including turns other surfaces send, so the app can mirror them live), answer approvals and clarifications, stop and steer. Every other
   method, any other session, attachments, model or prompt overrides and rewinds are refused by the bridge.
   Questions only a desktop can answer (sudo, secrets) are declined so the agent doesn't wait.
 

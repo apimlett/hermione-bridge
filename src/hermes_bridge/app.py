@@ -749,7 +749,8 @@ class Bridge:
             if (not isinstance(row, dict) or row.get("row_kind", "message") != "message"
                     or row.get("role") not in ("user", "assistant") or not isinstance(row.get("text"), str)):
                 continue
-            out.append({"role": row["role"], "content": row["text"], "timestamp": row.get("timestamp")})
+            out.append({**({"id": row["row_id"]} if isinstance(row.get("row_id"), (int, str)) else {}),
+                        "role": row["role"], "content": row["text"], "timestamp": row.get("timestamp")})
         out.sort(key=lambda m: m["timestamp"] if isinstance(m["timestamp"], (int, float)) else 0)
         return 200, {"session_id": rows["chat"]["session_id"], "messages": out,
                      "more": bool(isinstance(page, dict) and page.get("next_cursor"))}

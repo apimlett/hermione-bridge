@@ -74,7 +74,35 @@ SESSION_EVENTS = frozenset({
     "message.start", "message.delta", "message.interim", "message.complete", "reasoning.available",
     "tool.start", "tool.complete", "tool.generating", "status.update", "error", "notice", "session.title",
     "session.replay_gap", "approval.request", "approval.settled", "approval.cancelled", "clarify.request",
-    "clarify.settled", "todo.updated", "session.usage"})
+    "clarify.settled", "todo.updated", "session.usage", "session.info"})
+# ``session.info`` is how a viewer learns whose turn is whose: the owner publishes the pending admission
+# rows on every admission and settlement (gateway/session_authority.py ``_publish_pending``), each with the
+# submitting connection's ``input_id`` and ``client`` label. The classic CLI uses exactly these rows to
+# paint another surface's turn under "── continued on Desktop ──" (hermes_cli/gateway_tools_notify.py
+# ``viewer_turn_event``). The same event type also carries the session inventory
+# (``publish_local_session_info``: system prompt, tools, cwd, credential hint), so only these keys pass.
+_INFO_KEYS = ("stored_session_id", "pending", "running", "execution_generation", "queue_held", "revision",
+              "desktop_protocol", "title")
+_PENDING_KEYS = ("admission_id", "input_id", "text", "status", "outcome", "execution_generation", "sequence",
+                 "client", "automation", "display_kind", "steering")
+
+
+def _pending(rows: Any) -> list:
+    return [{k: row[k] for k in _PENDING_KEYS if k in row} for row in rows if isinstance(row, dict)] \
+        if isinstance(rows, list) else []
+
+
+def _session_info(payload: Any) -> dict:
+    out = {k: payload[k] for k in _INFO_KEYS if isinstance(payload, dict) and k in payload}
+    if "pending" in out:
+        out["pending"] = _pending(out["pending"])
+    return out
+
+
+def _trim_event(params: dict) -> dict:
+    if params.get("type") == "session.info":
+        return {**params, "payload": _session_info(params.get("payload"))}
+    return params
 # The snapshot fields a resume/events reply keeps; ``info`` is cut to its labels (the full inventory
 # carries the system prompt, tool and MCP lists, cwd and a credential hint), and the server->client
 # requests the phone never answers (``open_requests``, ``pending_connection``) are dropped.
@@ -139,9 +167,10 @@ class BotChatScope:
                 if type(value) is not bool:
                     return f"{key} must be true or false."
             elif key == "client":
-                if (not isinstance(value, dict) or set(value) - {"name", "version"} or not isinstance(value.get("name"), str)
+                if (not isinstance(value, dict) or set(value) - {"name", "version", "kind"}
+                        or not isinstance(value.get("name"), str)
                         or not all(isinstance(v, str) and len(v) <= 64 for v in value.values())):
-                    return "client must be {name, version?}."
+                    return "client must be {name, version?, kind?}."
             elif not isinstance(value, str) or (key != "session_id" and len(value) > _TEXT_LIMITS.get(key, 512)):
                 return f"{key} must be a string within its size limit."
         if method == "prompt.submit" and not (params["text"].strip() and params["submission_id"]):
@@ -170,7 +199,9 @@ class BotChatScope:
             params = frame.get("params") if isinstance(frame.get("params"), dict) else {}
             sid = params.get("session_id")
             kind = params.get("type")
-            if (sid in self.session_ids and kind in SESSION_EVENTS) or (not sid and kind in GLOBAL_EVENTS):
+            if sid in self.session_ids and kind in SESSION_EVENTS:
+                return "forward", {**frame, "params": _trim_event(params)}
+            if not sid and kind in GLOBAL_EVENTS:
                 return "forward", frame
             return "drop", None
         if method is not None:
@@ -190,8 +221,11 @@ class BotChatScope:
             result = {k: v for k, v in result.items() if k not in _SNAPSHOT_DROP}
             if isinstance(result.get("info"), dict):
                 result["info"] = {k: result["info"][k] for k in _SNAPSHOT_INFO if k in result["info"]}
+            if "pending" in result:
+                result["pending"] = _pending(result["pending"])
             if asked == "session.events.since" and isinstance(result.get("events"), list):
-                result["events"] = [e for e in result["events"] if isinstance(e, dict) and e.get("type") in SESSION_EVENTS]
+                result["events"] = [_trim_event(e) for e in result["events"]
+                                    if isinstance(e, dict) and e.get("type") in SESSION_EVENTS]
             frame = {**frame, "result": result}
         return "forward", frame
 
