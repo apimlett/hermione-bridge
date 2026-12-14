@@ -14,6 +14,17 @@ new_profile_backend = "docker"                  # HERMES_BRIDGE_NEW_PROFILE_BACK
 new_profile_cpu = 2                             # HERMES_BRIDGE_NEW_PROFILE_CPU: CPU cores per container
 new_profile_memory_mb = 4096                    # HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB
 
+# Relay each allowed profile's canonical "Bot Chat" to the app over Hermes's gateway WebSocket, so the
+# phone, Hermes Desktop and the Webapp share one conversation. It lets the bridge key run agent turns.
+# Needs allowed_profiles (above): the bridge refuses to start with shared_chat on and no allowlist.
+shared_chat = false                             # HERMES_BRIDGE_SHARED_CHAT ("true" / "false")
+# Limits. Open Bot Chat sockets, per profile and overall (more answer 429 too_many_sockets), and
+# gateway tickets the bridge may mint per minute for sockets, Bot Chat reads and slash commands
+# (more answer 429 rate_limited). Hermes's ticket store is shared with Desktop and the Webapp.
+# shared_chat_max_sockets_per_profile = 4       # HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS_PER_PROFILE (1-64)
+# shared_chat_max_sockets = 16                  # HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS (1-256)
+# gateway_tickets_per_minute = 60               # HERMES_BRIDGE_GATEWAY_TICKETS_PER_MINUTE (1-600)
+
 listen = "127.0.0.1:8765"                         # HERMES_BRIDGE_LISTEN
 dashboard_url = "http://127.0.0.1:9120"           # HERMES_BRIDGE_DASHBOARD_URL
 dashboard_token_file = "/etc/hermes-bridge/dashboard-token"  # HERMES_BRIDGE_DASHBOARD_TOKEN_FILE

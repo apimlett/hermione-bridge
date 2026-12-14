@@ -212,6 +212,7 @@ Environment variables, or keys in a TOML file passed with `--config` (environmen
 | `HERMES_BRIDGE_NEW_PROFILE_PREFIX` | unset | Reserved new-profile namespace, e.g. `mobile-`. Either scope setting activates mobile safety controls. |
 | `HERMES_BRIDGE_TIMEOUT` | `30` | Seconds per Hermes call. |
 | `HERMES_BRIDGE_HERMES_HOME` | `~/.hermes` | Hermes's root home, for slash commands. Profile `<p>` is `<root>/profiles/<p>`. |
+| `HERMES_BRIDGE_SHARED_CHAT` | `false` | `true` relays each profile's canonical **Bot Chat** to the app over Hermes's gateway WebSocket. It lets the bridge key run agent turns, so it's off by default. See [Shared Bot Chat](#shared-bot-chat). |
 | `HERMES_BRIDGE_NEW_PROFILE_BACKEND` | unset | Sandbox every profile the bridge creates. Only `docker`. See [Sandboxed new profiles](#sandboxed-new-profiles). |
 | `HERMES_BRIDGE_NEW_PROFILE_CPU` | Hermes default | CPU cores per new profile's container (0.25–64). Needs a backend. |
 | `HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB` | Hermes default | Memory per new profile's container (256–262144 MB). Needs a backend. |
@@ -382,6 +383,41 @@ pointing at that user's Hermes home if it isn't `~/.hermes`. Read-only sandboxin
 fine. If the home's path is very long, Hermes puts the socket under its `TMPDIR` and leaves a
 `gateway.sock.path` pointer; then the bridge must share that `/tmp` (no `PrivateTmp=true`). A named profile
 works when its own gateway runs, or when the default gateway serves it (`gateway.multiplex_profiles`).
+
+## Shared Bot Chat
+
+Hermes's API server won't run turns in a session another client owns, so a phone chatting through it gets a
+separate session from Hermes Desktop and the Webapp. Hermes's own answer is its gateway WebSocket (a
+`prompt.submit` on the shared session). With `shared_chat = true` the bridge lets the app use it for each
+profile's **Bot Chat**, the one conversation Desktop and the Webapp show:
+
+- `GET /v1/profiles/<p>/bot-chat`: the Bot Chat's id (`404 bot_chat_missing` if the profile has none yet).
+- `GET /v1/profiles/<p>/bot-chat/messages?limit=N`: its newest transcript rows (no attach, no write).
+- `GET /v1/profiles/<p>/bot-chat/socket`: a WebSocket (subprotocol `hermes-gateway-v1`). The bridge opens the
+  gateway socket as above (a ticket bound to that profile) and relays a filtered set of frames: attach to the
+  Bot Chat, send text, stream its events (including turns other surfaces send, so the app can mirror them live), answer approvals and clarifications, stop and steer. Every other
+  method, any other session, attachments, model or prompt overrides and rewinds are refused by the bridge.
+  Questions only a desktop can answer (sudo, secrets) are declined so the agent doesn't wait.
+
+All three need the bridge key and respect mobile scope. `shared_chat` requires `allowed_profiles`: the bridge
+won't start with the relay on and no explicit allowlist, so a profile's Bot Chat (the default profile's
+included) is only reachable when you list it. Your proxy must pass WebSocket upgrades (Tailscale
+Serve does). Upgrades from a browser page (an `Origin` of `http(s)://…` or `null`) are refused with 403
+`origin_forbidden`; the app sends a non-web origin.
+
+**Limits.** Each socket holds a gateway connection and a bridge thread, and every gateway call mints a
+one-use ticket in Hermes's ticket store, which Desktop and the Webapp share. So the bridge caps both:
+
+| Setting (env `HERMES_BRIDGE_…`) | Default | Over the limit |
+|---|---|---|
+| `shared_chat_max_sockets_per_profile` (`SHARED_CHAT_MAX_SOCKETS_PER_PROFILE`) | 4 | 429 `too_many_sockets` |
+| `shared_chat_max_sockets` (`SHARED_CHAT_MAX_SOCKETS`) | 16 | 429 `too_many_sockets` |
+| `gateway_tickets_per_minute` (`GATEWAY_TICKETS_PER_MINUTE`), all gateway calls | 60 | 429 `rate_limited` |
+
+Both 429s carry `retry_after` (seconds) in the error and a `Retry-After` header, and are answered before a
+socket is upgraded. A phone uses one socket while a chat is open and a second during its own turn.
+
+Design, contract and limits: [docs/prd/shared-conversation.md](docs/prd/shared-conversation.md).
 
 ## Compatibility
 

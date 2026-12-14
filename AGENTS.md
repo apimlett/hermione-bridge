@@ -10,6 +10,7 @@ A small, standard-library-only Python (>= 3.11) service that exposes an allowlis
 - `src/hermes_bridge/config.py`: TOML and environment configuration (environment wins).
 - `src/hermes_bridge/server.py`: stdlib HTTP server. 64 KB body cap, 30 s socket timeout.
 - `src/hermes_bridge/gateway.py` and `upstream.py`: gateway socket and dashboard clients.
+- `src/hermes_bridge/relay.py`: the shared Bot Chat relay (phone WebSocket to Hermes's gateway, filtered). Off unless `shared_chat` is set.
 
 The Hermione change is **mobile scope** (`allowed_profiles`, `new_profile_prefix`). When enabled, it restricts the roster and profile paths, blocks cloning and gateway restarts, limits slash commands to `/status`, `/help` and `/title text`, and rejects duplicate query parameters. See the README section "Mobile profile scope".
 
@@ -17,7 +18,8 @@ The Hermione change is **mobile scope** (`allowed_profiles`, `new_profile_prefix
 
 1. [docs/DEVELOPMENT_HANDOFF.md](docs/DEVELOPMENT_HANDOFF.md): commands, provenance, modifications, verified and unverified functionality, release blockers.
 2. [docs/prd/native-artefacts.md](docs/prd/native-artefacts.md): **canonical** cross-repository PRD for the proposed artefact service. Proposed, not implemented.
-3. [README.md](README.md): upstream setup and API reference, plus the Hermione scope section.
+3. [docs/prd/shared-conversation.md](docs/prd/shared-conversation.md): **canonical** PRD for the shared Bot Chat (phone and Desktop in one conversation). Implemented on a branch, fixture-tested only.
+4. [README.md](README.md): upstream setup and API reference, plus the Hermione scope section.
 
 ## Hard rules
 

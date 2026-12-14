@@ -9,9 +9,11 @@ in two steps, and so does this module:
    process running as the same OS user can connect; the peer's uid is checked both ways.
 2. A WebSocket to ``<api_origin>/api/ws`` with the ticket as a subprotocol, then one JSON-RPC call.
 
-Only ``commands.catalog`` and ``slash.exec`` are ever sent (see ``METHODS``); Hermes decides which
-commands a session may run. Nothing here listens on a port, and ``api_origin`` must be loopback.
-Standard library only: a minimal RFC 6455 client, enough for one request and its reply.
+One-shot calls send only ``commands.catalog`` and ``slash.exec`` (``METHODS``) or the read-only
+``session.list`` / ``session.transcript`` (``READ_METHODS``); Hermes decides which commands a session
+may run. :meth:`Gateway.open` hands the shared Bot Chat relay (``relay.py``) a long-lived socket, which
+filters every frame itself. Nothing here listens on a port, and ``api_origin`` must be loopback.
+Standard library only: a minimal RFC 6455 client.
 """
 from __future__ import annotations
 
@@ -24,17 +26,25 @@ import secrets
 import socket
 import stat
 import struct
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
 METHODS = frozenset({"commands.catalog", "slash.exec"})
+# Stored reads that attach nothing and write nothing (gateway/session_controls.py list_sessions with a
+# title; gateway/session_stored_reads.py session.transcript).
+READ_METHODS = frozenset({"session.list", "session.transcript"})
 WS_PROTOCOL = "hermes-gateway-v1"
 TICKET_PREFIX = "hermes-gateway-ticket."
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 MAX_CONTROL_REPLY = 512 * 1024
 MAX_MESSAGE = 16 * 1024 * 1024
+# A persisted socket waits indefinitely for messages, but a write that makes no progress for this long
+# fails (Hermes stopped reading), so a stuck relay can't hold its socket slot forever.
+PERSIST_STALL_SECONDS = 30.0
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -44,6 +54,14 @@ class GatewayUnavailable(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class GatewayRateLimited(GatewayUnavailable):
+    """The bridge's own ticket budget is spent (``gateway_tickets_per_minute``); retry after ``retry_after`` s."""
+
+    def __init__(self, retry_after: int):
+        super().__init__("rate_limited", "Too many requests to Hermes's gateway from the bridge; try again shortly.")
+        self.retry_after = retry_after
 
 
 class GatewayRefused(Exception):
@@ -59,16 +77,50 @@ def profile_home(root: Path, profile: str) -> Path:
 
 
 class Gateway:
-    def __init__(self, hermes_root: Path, timeout: float = 30.0):
+    def __init__(self, hermes_root: Path, timeout: float = 30.0, tickets_per_minute: int = 60):
         self.root = Path(hermes_root).expanduser()
         self.timeout = timeout
+        # Every open mints a ticket in Hermes's TicketStore, which Desktop, the TUI and the Webapp share
+        # (MAX_ENTRIES 1024, 30 s TTL; gateway/runtime_bootstrap.py). A sliding one-minute window keeps a
+        # misbehaving phone (or a stolen bridge key) from crowding them out.
+        self.tickets_per_minute = tickets_per_minute
+        self._mints: deque[float] = deque()
+        self._mint_lock = threading.Lock()
+
+    def _spend_ticket(self) -> None:
+        with self._mint_lock:
+            now = time.monotonic()
+            while self._mints and now - self._mints[0] >= 60:
+                self._mints.popleft()
+            if len(self._mints) >= self.tickets_per_minute:
+                raise GatewayRateLimited(max(1, int(60 - (now - self._mints[0])) + 1))
+            self._mints.append(now)
 
     def call(self, profile: str, method: str, params: dict, timeout: Optional[float] = None) -> Any:
         if method not in METHODS:
             raise ValueError(f"method {method!r} is not allowed")
+        with self.open(profile, timeout) as ws:
+            return ws.rpc(method, params)
+
+    def read(self, profile: str, calls: list[tuple[str, Any]], timeout: Optional[float] = None) -> list[Any]:
+        """Stored reads on one socket; each later call may depend on the previous result:
+        ``calls`` holds ``(method, params)`` or ``(method, fn(previous_result) -> params)``."""
+        results: list[Any] = []
+        with self.open(profile, timeout) as ws:
+            for method, params in calls:
+                if method not in READ_METHODS:
+                    raise ValueError(f"method {method!r} is not allowed")
+                results.append(ws.rpc(method, params(results[-1]) if callable(params) else params))
+        return results
+
+    def open(self, profile: str, timeout: Optional[float] = None) -> "_WebSocket":
+        """A socket on the gateway serving *profile*, authenticated with a one-use ``interactive``
+        ticket bound to that profile (frames naming another profile are refused by Hermes). The
+        deadline covers discovery and the handshake; call ``persist()`` to keep it open longer."""
         deadline = time.monotonic() + (timeout or self.timeout)
         home = profile_home(self.root, profile)
         control, ident, profile_id = self._discover(home)
+        self._spend_ticket()
         grant = _control_request(control, {"protocol": 1, "id": 1, "verb": "session-ticket", "params": {
             "profile_id": profile_id, "instance_id": ident["instance_id"], "purpose": "interactive"}}, deadline)
         result = grant.get("result") if grant.get("ok") is True else None
@@ -76,8 +128,7 @@ class Gateway:
                 or result.get("instance_id") != ident["instance_id"] or result.get("profile_id") != profile_id):
             raise GatewayUnavailable("gateway_refused_ticket", "Hermes's gateway refused to open a session for the bridge.")
         host, port = _loopback_origin(ident.get("api_origin"))
-        with _WebSocket(host, port, "/api/ws", [WS_PROTOCOL, TICKET_PREFIX + result["ticket"]], deadline) as ws:
-            return ws.rpc(method, params)
+        return _WebSocket(host, port, "/api/ws", [WS_PROTOCOL, TICKET_PREFIX + result["ticket"]], deadline)
 
     # ------------------------------------------------------------------ discovery
     def _discover(self, home: Path) -> tuple[Path, dict, str]:
@@ -199,9 +250,10 @@ def _left(deadline: float) -> float:
 class _WebSocket:
     """A client for one JSON-RPC exchange: handshake, masked text frames out, text frames in."""
 
-    def __init__(self, host: str, port: int, path: str, protocols: list[str], deadline: float):
+    def __init__(self, host: str, port: int, path: str, protocols: list[str], deadline: Optional[float]):
         self.deadline = deadline
         self._next_id = 0
+        self._send_lock = threading.Lock()
         try:
             self.sock = socket.create_connection((host, port), timeout=_left(deadline))
         except OSError:
@@ -232,9 +284,34 @@ class _WebSocket:
         return self
 
     def __exit__(self, *exc):
+        self.close()
+
+    def close(self) -> None:
+        # Never wait here: another thread may be stuck in a write holding the send lock. The close
+        # frame is best effort (skipped while a write is in progress, never blocking), and shutdown
+        # wakes any thread blocked on this socket.
+        if self._send_lock.acquire(blocking=False):
+            try:
+                with contextlib.suppress(OSError):
+                    self.sock.send(self._frame(0x8, struct.pack("!H", 1000)), getattr(socket, "MSG_DONTWAIT", 0))
+            finally:
+                self._send_lock.release()
         with contextlib.suppress(OSError):
-            self._send(0x8, struct.pack("!H", 1000))
+            self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
+
+    def persist(self) -> None:
+        """No deadline from now on: reads wait until a message arrives or the gateway closes; a write
+        that stalls for PERSIST_STALL_SECONDS fails."""
+        self.deadline = None
+        self.sock.settimeout(PERSIST_STALL_SECONDS)
+
+    def send_text(self, payload: bytes) -> None:
+        self._send(0x1, payload)
+
+    def read_message(self) -> bytes:
+        """The next text/binary message (pings answered on the way); GatewayUnavailable on close."""
+        return self._message()
 
     def rpc(self, method: str, params: dict) -> Any:
         self._next_id += 1
@@ -258,10 +335,14 @@ class _WebSocket:
     # ---- framing
     def _recv(self, n: int) -> None:
         while len(self.buf) < n:
-            self.sock.settimeout(_left(self.deadline))
+            # Persisted: the socket keeps its stall timeout (it bounds writes); a quiet read just waits on.
+            if self.deadline is not None:
+                self.sock.settimeout(_left(self.deadline))
             try:
                 chunk = self.sock.recv(65536)
             except socket.timeout:
+                if self.deadline is None:
+                    continue
                 raise GatewayUnavailable("gateway_timeout", "Hermes's gateway didn't answer in time.") from None
             if not chunk:
                 raise GatewayUnavailable("gateway_closed", "Hermes's gateway closed the connection.")
@@ -283,14 +364,19 @@ class _WebSocket:
         del self.buf[:i]
         return out
 
-    def _send(self, opcode: int, payload: bytes) -> None:
+    @staticmethod
+    def _frame(opcode: int, payload: bytes) -> bytes:
         mask = secrets.token_bytes(4)
         n = len(payload)
         head = bytes([0x80 | opcode])
         head += bytes([0x80 | n]) if n < 126 else (bytes([0x80 | 126]) + struct.pack("!H", n) if n < 65536
                                                     else bytes([0x80 | 127]) + struct.pack("!Q", n))
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        self.sock.sendall(head + mask + masked)
+        return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+    def _send(self, opcode: int, payload: bytes) -> None:
+        frame = self._frame(opcode, payload)
+        with self._send_lock:
+            self.sock.sendall(frame)
 
     def _message(self) -> bytes:
         parts: list[bytes] = []

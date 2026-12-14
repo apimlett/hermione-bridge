@@ -19,6 +19,10 @@ ENV = {
     "timeout": "HERMES_BRIDGE_TIMEOUT",
     "hermes_home": "HERMES_BRIDGE_HERMES_HOME",
     "worker_observability": "HERMES_BRIDGE_WORKER_OBSERVABILITY",
+    "shared_chat": "HERMES_BRIDGE_SHARED_CHAT",
+    "shared_chat_max_sockets": "HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS",
+    "shared_chat_max_sockets_per_profile": "HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS_PER_PROFILE",
+    "gateway_tickets_per_minute": "HERMES_BRIDGE_GATEWAY_TICKETS_PER_MINUTE",
     "new_profile_backend": "HERMES_BRIDGE_NEW_PROFILE_BACKEND",
     "new_profile_cpu": "HERMES_BRIDGE_NEW_PROFILE_CPU",
     "new_profile_memory_mb": "HERMES_BRIDGE_NEW_PROFILE_MEMORY_MB",
@@ -49,6 +53,15 @@ class Config:
     allowed_profiles: tuple[str, ...] | None = None
     new_profile_prefix: str | None = None
     worker_observability: bool = False
+    # Relay each profile's canonical "Bot Chat" over Hermes's gateway WebSocket (relay.py). Off by
+    # default: it lets the bridge key run agent turns, which it otherwise cannot.
+    shared_chat: bool = False
+    # Relay limits. Each relay socket holds a gateway connection and a bridge thread; every gateway
+    # call (relay socket, Bot Chat read, slash command) mints a one-use ticket in Hermes's TicketStore,
+    # which every local client shares (1024 entries, 30 s; gateway/runtime_bootstrap.py).
+    shared_chat_max_sockets: int = 16
+    shared_chat_max_sockets_per_profile: int = 4
+    gateway_tickets_per_minute: int = 60
 
     # New-profile sandbox policy. Hermes runs a profile with no terminal.backend directly on the
     # host as the Hermes user; when set, every profile the bridge creates gets this backend and
@@ -60,6 +73,21 @@ class Config:
     def __post_init__(self) -> None:
         if type(self.worker_observability) is not bool:
             raise ConfigError("worker_observability must be a boolean")
+        if type(self.shared_chat) is not bool:
+            raise ConfigError("shared_chat must be a boolean")
+        if self.shared_chat and self.allowed_profiles is None:
+            # Without an explicit allowlist the bridge key would reach every profile's Bot Chat,
+            # the default profile's included.
+            raise ConfigError("shared_chat needs mobile scope with allowed_profiles set (list the profiles whose "
+                              "Bot Chat the app may use; [] allows only new_profile_prefix profiles)")
+        for name, upper in (("shared_chat_max_sockets", 256), ("shared_chat_max_sockets_per_profile", 64),
+                            ("gateway_tickets_per_minute", 600)):
+            value = getattr(self, name)
+            if type(value) is not int or not 1 <= value <= upper:
+                raise ConfigError(f"{name} must be a whole number from 1 to {upper}")
+        if self.shared_chat_max_sockets_per_profile > self.shared_chat_max_sockets:
+            raise ConfigError("shared_chat_max_sockets_per_profile can't exceed shared_chat_max_sockets "
+                              "(the per profile limit is part of the overall one)")
         if self.new_profile_backend is not None and self.new_profile_backend not in SANDBOX_BACKENDS:
             raise ConfigError(f"new_profile_backend must be one of {', '.join(SANDBOX_BACKENDS)} "
                               f"(got {self.new_profile_backend!r})")
@@ -117,7 +145,7 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
         with open(config_file, "rb") as fh:
             raw = tomllib.load(fh)
     for key, var in ENV.items():
-        if var in env and (key in ("allowed_profiles", "new_profile_prefix", "worker_observability") or env[var]):
+        if var in env and (key in ("allowed_profiles", "new_profile_prefix", "worker_observability", "shared_chat") or env[var]):
             raw[key] = env[var]
     for key, kind in (("new_profile_cpu", float), ("new_profile_memory_mb", int)):
         if key in raw:
@@ -131,13 +159,24 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
                 raw[key] = kind(number)
             except (TypeError, ValueError):
                 raise ConfigError(f"{key} must be {'a whole' if kind is int else 'a'} number, got {value!r}") from None
+    for key in ("shared_chat_max_sockets", "shared_chat_max_sockets_per_profile", "gateway_tickets_per_minute"):
+        if key in raw:
+            value = raw[key]
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value)
+            if type(value) is not int:
+                raise ConfigError(f"{key} must be a whole number, got {value!r}")
+            raw[key] = value
     if "new_profile_backend" in raw and not (isinstance(raw["new_profile_backend"], str) and raw["new_profile_backend"]):
         raise ConfigError(f"new_profile_backend must be a backend name, got {raw['new_profile_backend']!r}")
-    workers = raw.get("worker_observability", False)
-    if isinstance(workers, str) and workers in ("true", "false"):
-        workers = workers == "true"
-    if type(workers) is not bool:
-        raise ConfigError("worker_observability must be true or false")
+    flags = {}
+    for flag in ("worker_observability", "shared_chat"):
+        value = raw.get(flag, False)
+        if isinstance(value, str) and value in ("true", "false"):
+            value = value == "true"
+        if type(value) is not bool:
+            raise ConfigError(f"{flag} must be true or false")
+        flags[flag] = value
     listen = str(raw.get("listen", "127.0.0.1:8765"))
     host, _, port = listen.rpartition(":")
     if not host or not port.isdigit():
@@ -156,7 +195,9 @@ def load(config_file: str | None = None, environ: dict | None = None) -> Config:
                           if isinstance(raw.get("allowed_profiles"), str)
                           else tuple(raw["allowed_profiles"]) if "allowed_profiles" in raw else None),
         new_profile_prefix=raw.get("new_profile_prefix"),
-        worker_observability=workers,
+        worker_observability=flags["worker_observability"], shared_chat=flags["shared_chat"],
+        **{k: raw[k] for k in ("shared_chat_max_sockets", "shared_chat_max_sockets_per_profile", "gateway_tickets_per_minute")
+           if k in raw},
         base_path=base, dashboard_profile=str(raw.get("dashboard_profile", "default")),
         timeout=float(raw.get("timeout", 30)),
         hermes_home=Path(str(raw.get("hermes_home", "~/.hermes"))).expanduser(),
