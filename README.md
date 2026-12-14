@@ -399,8 +399,25 @@ profile's **Bot Chat**, the one conversation Desktop and the Webapp show:
   method, any other session, attachments, model or prompt overrides and rewinds are refused by the bridge.
   Questions only a desktop can answer (sudo, secrets) are declined so the agent doesn't wait.
 
-All three need the bridge key and respect mobile scope. Your proxy must pass WebSocket upgrades (Tailscale
-Serve does). Design, contract and limits: [docs/prd/shared-conversation.md](docs/prd/shared-conversation.md).
+All three need the bridge key and respect mobile scope. `shared_chat` requires `allowed_profiles`: the bridge
+won't start with the relay on and no explicit allowlist, so a profile's Bot Chat (the default profile's
+included) is only reachable when you list it. Your proxy must pass WebSocket upgrades (Tailscale
+Serve does). Upgrades from a browser page (an `Origin` of `http(s)://…` or `null`) are refused with 403
+`origin_forbidden`; the app sends a non-web origin.
+
+**Limits.** Each socket holds a gateway connection and a bridge thread, and every gateway call mints a
+one-use ticket in Hermes's ticket store, which Desktop and the Webapp share. So the bridge caps both:
+
+| Setting (env `HERMES_BRIDGE_…`) | Default | Over the limit |
+|---|---|---|
+| `shared_chat_max_sockets_per_profile` (`SHARED_CHAT_MAX_SOCKETS_PER_PROFILE`) | 4 | 429 `too_many_sockets` |
+| `shared_chat_max_sockets` (`SHARED_CHAT_MAX_SOCKETS`) | 16 | 429 `too_many_sockets` |
+| `gateway_tickets_per_minute` (`GATEWAY_TICKETS_PER_MINUTE`), all gateway calls | 60 | 429 `rate_limited` |
+
+Both 429s carry `retry_after` (seconds) in the error and a `Retry-After` header, and are answered before a
+socket is upgraded. A phone uses one socket while a chat is open and a second during its own turn.
+
+Design, contract and limits: [docs/prd/shared-conversation.md](docs/prd/shared-conversation.md).
 
 ## Compatibility
 

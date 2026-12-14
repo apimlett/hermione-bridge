@@ -61,7 +61,7 @@ PYTHONPATH=src python3 -m hermes_bridge --config <your.toml> serve
   - a first or unknown-status key is issued only to a verified sandboxed profile; profiles in the creation namespace are (re)sandboxed, others refused (`409 sandbox_required`);
   - local (command) and catalog MCP servers are refused for any profile whose terminal isn't local (`403 host_mcp_denied`), because Hermes runs them on the host;
   - `GET /v1/status` reports `policy.new_profile_sandbox`; tests in `tests/test_sandbox_policy.py`.
-- Shared Bot Chat (`shared_chat`, off by default; trimmed `session.info` pending rows let the app mirror other surfaces' turns live): `GET /v1/profiles/<p>/bot-chat`, `/bot-chat/messages` and the `/bot-chat/socket` WebSocket relay to Hermes's gateway (`src/hermes_bridge/relay.py`; `gateway.py` gains `read` and `open`; `server.py` performs the upgrade). Tests in `tests/test_shared_chat.py` against the extended fake gateway. See [prd/shared-conversation.md](prd/shared-conversation.md).
+- Shared Bot Chat (`shared_chat`, off by default; trimmed `session.info` pending rows let the app mirror other surfaces' turns live): `GET /v1/profiles/<p>/bot-chat`, `/bot-chat/messages` and the `/bot-chat/socket` WebSocket relay to Hermes's gateway (`src/hermes_bridge/relay.py`; `gateway.py` gains `read` and `open`; `server.py` performs the upgrade). Needs `allowed_profiles`; capped by `shared_chat_max_sockets(_per_profile)` and `gateway_tickets_per_minute` (429s); browser `Origin`s refused. Tests in `tests/test_shared_chat.py` against the extended fake gateway. See [prd/shared-conversation.md](prd/shared-conversation.md).
 - New files: `tests/test_mobile_scope.py` (15 tests), `CLAUDE.md`, `AGENTS.md` and `docs/`.
 
 ## Verified versus unverified
