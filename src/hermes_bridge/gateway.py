@@ -42,6 +42,9 @@ TICKET_PREFIX = "hermes-gateway-ticket."
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 MAX_CONTROL_REPLY = 512 * 1024
 MAX_MESSAGE = 16 * 1024 * 1024
+# A persisted socket waits indefinitely for messages, but a write that makes no progress for this long
+# fails (Hermes stopped reading), so a stuck relay can't hold its socket slot forever.
+PERSIST_STALL_SECONDS = 30.0
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -284,15 +287,24 @@ class _WebSocket:
         self.close()
 
     def close(self) -> None:
-        with contextlib.suppress(OSError):
-            self._send(0x8, struct.pack("!H", 1000))
+        # Never wait here: another thread may be stuck in a write holding the send lock. The close
+        # frame is best effort (skipped while a write is in progress, never blocking), and shutdown
+        # wakes any thread blocked on this socket.
+        if self._send_lock.acquire(blocking=False):
+            try:
+                with contextlib.suppress(OSError):
+                    self.sock.send(self._frame(0x8, struct.pack("!H", 1000)), getattr(socket, "MSG_DONTWAIT", 0))
+            finally:
+                self._send_lock.release()
         with contextlib.suppress(OSError):
             self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
 
     def persist(self) -> None:
-        """No deadline from now on: reads block until a message arrives or the gateway closes."""
+        """No deadline from now on: reads wait until a message arrives or the gateway closes; a write
+        that stalls for PERSIST_STALL_SECONDS fails."""
         self.deadline = None
+        self.sock.settimeout(PERSIST_STALL_SECONDS)
 
     def send_text(self, payload: bytes) -> None:
         self._send(0x1, payload)
@@ -323,10 +335,14 @@ class _WebSocket:
     # ---- framing
     def _recv(self, n: int) -> None:
         while len(self.buf) < n:
-            self.sock.settimeout(None if self.deadline is None else _left(self.deadline))
+            # Persisted: the socket keeps its stall timeout (it bounds writes); a quiet read just waits on.
+            if self.deadline is not None:
+                self.sock.settimeout(_left(self.deadline))
             try:
                 chunk = self.sock.recv(65536)
             except socket.timeout:
+                if self.deadline is None:
+                    continue
                 raise GatewayUnavailable("gateway_timeout", "Hermes's gateway didn't answer in time.") from None
             if not chunk:
                 raise GatewayUnavailable("gateway_closed", "Hermes's gateway closed the connection.")
@@ -348,15 +364,19 @@ class _WebSocket:
         del self.buf[:i]
         return out
 
-    def _send(self, opcode: int, payload: bytes) -> None:
+    @staticmethod
+    def _frame(opcode: int, payload: bytes) -> bytes:
         mask = secrets.token_bytes(4)
         n = len(payload)
         head = bytes([0x80 | opcode])
         head += bytes([0x80 | n]) if n < 126 else (bytes([0x80 | 126]) + struct.pack("!H", n) if n < 65536
                                                     else bytes([0x80 | 127]) + struct.pack("!Q", n))
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+    def _send(self, opcode: int, payload: bytes) -> None:
+        frame = self._frame(opcode, payload)
         with self._send_lock:
-            self.sock.sendall(head + mask + masked)
+            self.sock.sendall(frame)
 
     def _message(self) -> bytes:
         parts: list[bytes] = []

@@ -42,9 +42,17 @@ class ScopePolicyTest(unittest.TestCase):
 
     def setUp(self):
         self.scope = BotChatScope("default", {BOT})
+        self.ids = {}  # phone id -> the bridge-owned id the gateway saw for its latest forward
 
     def client(self, method, params=None, rid="c1"):
-        return self.scope.client_frame({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+        verdict = self.scope.client_frame({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+        if verdict[0] == "forward":
+            self.ids[rid] = verdict[1]["id"]
+        return verdict
+
+    def gid(self, rid):
+        """The id the gateway answers with: the bridge's id for a forwarded request."""
+        return self.ids.get(rid, rid)
 
     def assertDenied(self, verdict, reason="bridge_denied"):
         self.assertEqual(verdict[0], "reply", verdict)
@@ -110,9 +118,9 @@ class ScopePolicyTest(unittest.TestCase):
         self.assertEqual(verdict[0], "decline")
         self.assertEqual((verdict[1]["id"], verdict[1]["error"]["code"]), ("srq-1", -32601))
         # Responses go back only for requests the phone sent.
-        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": "c9", "result": {}})[0], "drop")
+        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("c9"), "result": {}})[0], "drop")
         self.client("ping", rid="c9")
-        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": "c9", "result": {}})[0], "forward")
+        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("c9"), "result": {}})[0], "forward")
 
     def test_only_chat_events_and_a_trimmed_snapshot_reach_the_phone(self):
         ev = {"jsonrpc": "2.0", "method": "event", "params": {"type": "session.info", "session_id": BOT,
@@ -122,7 +130,7 @@ class ScopePolicyTest(unittest.TestCase):
         self.assertEqual((verdict, out["params"]["payload"]), ("forward", {}))  # inventory stripped
         self.assertEqual(self.scope.gateway_frame({**ev, "params": {**ev["params"], "type": "preview.updated"}})[0], "drop")
         self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
-        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r1", "result": {
+        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("r1"), "result": {
             "session_id": BOT, "messages": [], "prompts": [{"kind": "approval"}],
             "info": {"desktop_protocol": "hermes-gateway-v1", "title": "Bot Chat", "system_prompt": "secret persona",
                      "credential_hint": "sk-...", "cwd": "/somewhere"},
@@ -133,7 +141,7 @@ class ScopePolicyTest(unittest.TestCase):
         self.assertNotIn("pending_connection", out["result"])
         self.assertEqual(out["result"]["prompts"], [{"kind": "approval"}])
         self.client("session.events.since", {"session_id": BOT, "last_sequence": 3}, rid="r2")
-        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r2", "result": {
+        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("r2"), "result": {
             "events": [{"type": "message.delta", "payload": {"text": "a"}}, {"type": "session.info", "payload": {"system_prompt": "secret persona"}}]}})
         self.assertEqual(out["result"]["events"], [{"type": "message.delta", "payload": {"text": "a"}},
                                                    {"type": "session.info", "payload": {}}])  # replayed info trimmed too
@@ -164,7 +172,7 @@ class ScopePolicyTest(unittest.TestCase):
         self.assertEqual((verdict, out["params"]["payload"]), ("forward", {}))
         # Resume snapshots get the same row trim.
         self.client("session.resume", {"title": "Bot Chat"}, rid="r3")
-        _, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r3", "result": {"session_id": BOT, "pending": [row]}})
+        _, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("r3"), "result": {"session_id": BOT, "pending": [row]}})
         self.assertNotIn("secret_field", out["result"]["pending"][0])
         self.assertNotIn("ref", out["result"]["pending"][0])
 
@@ -175,7 +183,7 @@ class ScopePolicyTest(unittest.TestCase):
     def test_a_request_id_in_flight_is_not_reused(self):
         self.assertEqual(self.client("ping", rid="d1")[0], "forward")
         self.assertDenied(self.client("ping", rid="d1"))  # the gateway's one answer could only settle one of them
-        self.scope.gateway_frame({"jsonrpc": "2.0", "id": "d1", "result": {}})
+        self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("d1"), "result": {}})
         self.assertEqual(self.client("ping", rid="d1")[0], "forward")  # answered: free again
 
     def test_unanswered_requests_expire_instead_of_wedging_the_socket(self):
@@ -187,7 +195,20 @@ class ScopePolicyTest(unittest.TestCase):
         now[0] += 3600  # the gateway never answered any of them
         self.assertEqual(self.client("ping", rid="late")[0], "forward")
         # An answer to an expired request no longer reaches the phone.
-        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": "p0", "result": {}})[0], "drop")
+        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("p0"), "result": {}})[0], "drop")
+
+    def test_a_late_reply_cannot_answer_a_newer_request_that_reused_its_id(self):
+        now = [1000.0]
+        self.scope.clock = lambda: now[0]
+        self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
+        resume_wire_id = self.gid("r1")
+        now[0] += 3600  # the resume expired unanswered; the phone reuses its id for a ping
+        self.assertEqual(self.client("ping", rid="r1")[0], "forward")
+        late = {"jsonrpc": "2.0", "id": resume_wire_id, "result": {
+            "session_id": BOT, "info": {"system_prompt": "SECRET"}, "open_requests": [{"method": "sudo"}]}}
+        self.assertEqual(self.scope.gateway_frame(late), ("drop", None))  # unfiltered snapshot never reaches the phone
+        verdict, out = self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("r1"), "result": {}})
+        self.assertEqual((verdict, out["id"]), ("forward", "r1"))  # the ping's answer, under the phone's own id
 
     def test_resume_by_the_root_id_survives_compaction(self):
         # After compaction the lookup's session_id is the new tip and its id the lineage root; the app
@@ -199,8 +220,98 @@ class ScopePolicyTest(unittest.TestCase):
 
     def test_resume_result_teaches_the_new_lineage_tip(self):
         self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
-        self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r1", "result": {"session_id": "local-tip-2", "stored_session_id": "local-tip-2"}})
+        self.scope.gateway_frame({"jsonrpc": "2.0", "id": self.gid("r1"), "result": {"session_id": "local-tip-2", "stored_session_id": "local-tip-2"}})
         self.assertEqual(self.client("prompt.submit", {"session_id": "local-tip-2", "text": "hi", "submission_id": "k"})[0], "forward")
+
+
+class PhoneFramingTest(unittest.TestCase):
+    """The phone-side reader bounds a message by bytes AND by fragment count."""
+
+    def _reader(self, frames: bytes):
+        from hermes_bridge.relay import _Framed
+        server, client = socket.socketpair()
+        self.addCleanup(server.close)
+        self.addCleanup(client.close)
+        client.sendall(frames)
+        client.shutdown(socket.SHUT_WR)
+        server.settimeout(5)
+        return _Framed(server, masked=False, max_message=1024 * 1024)
+
+    @staticmethod
+    def _frame(opcode: int, payload: bytes, fin: bool) -> bytes:
+        mask = b"\x01\x02\x03\x04"
+        body = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return bytes([(0x80 if fin else 0) | opcode, 0x80 | len(payload)]) + mask + body
+
+    def test_endless_empty_fragments_close_the_socket(self):
+        from hermes_bridge.relay import Closed
+        # Six wire bytes each, zero payload: the byte cap never trips, so only a fragment cap stops it.
+        frames = self._frame(0x1, b"", fin=False) + self._frame(0x0, b"", fin=False) * 5000
+        reader = self._reader(frames + self._frame(0x0, b"{}", fin=True))
+        with self.assertRaises(Closed):
+            reader.read_message()
+
+    def test_a_fragmented_message_within_the_cap_is_read(self):
+        frames = self._frame(0x1, b'{"a":', fin=False) + self._frame(0x0, b"", fin=False) * 5 \
+            + self._frame(0x0, b"1}", fin=True)
+        self.assertEqual(json.loads(self._reader(frames).read_message()), {"a": 1})
+
+
+class GatewayStallTest(unittest.TestCase):
+    """A persisted gateway socket: quiet reads wait on, but a stuck write can't pin the relay forever."""
+
+    def _ws(self, stall):
+        from hermes_bridge import gateway
+        orig = getattr(gateway, "PERSIST_STALL_SECONDS", None)
+        setattr(gateway, "PERSIST_STALL_SECONDS", stall)
+        self.addCleanup(setattr, gateway, "PERSIST_STALL_SECONDS", orig)
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        self.addCleanup(ours.close)
+        ws = gateway._WebSocket.__new__(gateway._WebSocket)  # skip the handshake: a socket already upgraded
+        ws.sock, ws.deadline, ws.buf, ws._next_id, ws._send_lock = ours, 5.0, bytearray(), 0, threading.Lock()
+        ws.persist()
+        return ws, theirs
+
+    @staticmethod
+    def _flood(ws, errors):
+        try:
+            while True:
+                ws.send_text(b"x" * 65536)  # Hermes never reads: the send buffer fills
+        except OSError as e:
+            errors.append(e)
+
+    def test_a_write_hermes_never_reads_fails_instead_of_blocking_forever(self):
+        ws, _ = self._ws(stall=0.3)
+        errors = []
+        writer = threading.Thread(target=self._flood, args=(ws, errors), daemon=True)
+        writer.start()
+        writer.join(5)
+        self.assertFalse(writer.is_alive(), "the stuck write never gave up")
+        self.assertTrue(errors)
+
+    def test_close_does_not_wait_for_a_stuck_writer_and_wakes_it(self):
+        ws, _ = self._ws(stall=60)
+        errors = []
+        writer = threading.Thread(target=self._flood, args=(ws, errors), daemon=True)
+        writer.start()
+        time.sleep(0.3)  # the writer is now blocked holding the send lock
+        closer = threading.Thread(target=ws.close, daemon=True)
+        closer.start()
+        closer.join(3)
+        writer.join(3)
+        self.assertFalse(closer.is_alive(), "close() waited on the stuck writer")
+        self.assertFalse(writer.is_alive(), "close() didn't wake the stuck writer")
+
+    def test_a_quiet_persisted_socket_keeps_waiting_for_messages(self):
+        ws, theirs = self._ws(stall=0.2)
+        got = []
+        reader = threading.Thread(target=lambda: got.append(ws.read_message()), daemon=True)
+        reader.start()
+        time.sleep(0.7)  # several stall periods with nothing to read
+        theirs.sendall(b"\x81\x02{}")
+        reader.join(3)
+        self.assertEqual(got, [b"{}"])
 
 
 class SharedChatHttpTest(unittest.TestCase):

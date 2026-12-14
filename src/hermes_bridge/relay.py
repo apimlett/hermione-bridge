@@ -38,6 +38,7 @@ log = logging.getLogger("hermes_bridge")
 WS_PROTOCOL = "hermes-gateway-v1"
 BOT_CHAT_TITLE = "Bot Chat"
 MAX_PHONE_MESSAGE = 1024 * 1024
+MAX_PHONE_FRAGMENTS = 256  # frames per message; empty fragments would otherwise grow memory past the byte cap
 PHONE_IDLE_SECONDS = 75   # no frame at all (pongs count) for this long: the phone is gone
 PHONE_PING_SECONDS = 25   # keeps Android, Tailscale and the proxy from idling the socket out
 MAX_PENDING = 256         # phone requests awaiting the gateway's answer on one socket
@@ -127,8 +128,11 @@ class BotChatScope:
     def __init__(self, profile: str, session_ids: set[str]):
         self.profile = profile
         self.session_ids = set(session_ids)
-        # phone request id -> (method, when sent), awaiting the gateway's answer
-        self._pending: dict[Any, tuple[str, float]] = {}
+        # bridge-owned request id -> (phone's id, method, when sent), awaiting the gateway's answer. The
+        # gateway only ever sees bridge ids, so a late answer to an expired request can't be matched to
+        # a newer request that reused the phone's id (and skip that method's snapshot filtering).
+        self._pending: dict[str, tuple[Any, str, float]] = {}
+        self._next = 0
         self._lock = threading.Lock()
         self.clock = time.monotonic
 
@@ -159,14 +163,16 @@ class BotChatScope:
             return "reply", _error(rid, 4003, "not_bot_chat", "The phone may only use this profile's Bot Chat.")
         with self._lock:
             now = self.clock()
-            for stale in [k for k, (_, at) in self._pending.items() if now - at > PENDING_SECONDS]:
+            for stale in [k for k, (_, _, at) in self._pending.items() if now - at > PENDING_SECONDS]:
                 del self._pending[stale]  # never answered: forget it so it can't wedge the socket
-            if rid in self._pending:
+            if any(phone_id == rid for phone_id, _, _ in self._pending.values()):
                 return "reply", _error(rid, 4003, "bridge_denied", "That request id is already in flight; use a new one.")
             if len(self._pending) >= MAX_PENDING:
                 return "reply", _error(rid, 4003, "bridge_denied", "Too many requests in flight.")
-            self._pending[rid] = (method, now)
-        return "forward", {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+            self._next += 1
+            bridge_id = f"phone-{self._next}"
+            self._pending[bridge_id] = (rid, method, now)
+        return "forward", {"jsonrpc": "2.0", "id": bridge_id, "method": method, "params": params}
 
     def _value_problem(self, method: str, params: dict) -> Optional[str]:
         for key, value in params.items():
@@ -218,10 +224,11 @@ class BotChatScope:
             return "drop", None
         rid = frame.get("id")
         with self._lock:
-            entry = self._pending.pop(rid, None) if isinstance(rid, (str, int)) else None
-        asked = entry[0] if entry else None
-        if asked is None:
-            return "drop", None  # the bridge's own lookup, or nothing the phone asked for
+            entry = self._pending.pop(rid, None) if isinstance(rid, str) else None
+        if entry is None:
+            return "drop", None  # the bridge's own lookup, an expired request, or nothing the phone asked for
+        phone_id, asked, _ = entry
+        frame = {**frame, "id": phone_id}
         result = frame.get("result")
         if asked in ("session.resume", "session.events.since") and isinstance(result, dict):
             # The owner resolves a lineage to its current tip (compression rotates it): learn it, since
@@ -328,7 +335,7 @@ class _Framed:
                 raise Closed()
             if opcode >= 0x8 and (n > 125 or not b0 & 0x80):
                 raise Closed()
-            if opcode < 0x8 and total + n > self.max_message:
+            if opcode < 0x8 and (total + n > self.max_message or len(parts) >= MAX_PHONE_FRAGMENTS):
                 raise Closed()
             mask = self._read(4) if is_masked else None
             payload = self._read(n)
@@ -387,10 +394,12 @@ class Relay:
     def abort(self) -> None:
         """Close the gateway side and free the socket's slot (the upgrade failed, or the relay ended)."""
         self._done.set()
-        with contextlib.suppress(OSError):
-            self.upstream.close()
-        if self._on_close is not None and self._released.acquire(blocking=False):
-            self._on_close()
+        try:
+            with contextlib.suppress(OSError):
+                self.upstream.close()
+        finally:
+            if self._on_close is not None and self._released.acquire(blocking=False):
+                self._on_close()
 
     def run(self, sock: socket.socket, reader) -> None:
         phone = _Framed(sock, reader, masked=False, max_message=MAX_PHONE_MESSAGE)
