@@ -65,10 +65,10 @@ class ScopePolicyTest(unittest.TestCase):
                  ("approval.respond", {"execution_generation": 1, "prompt_id": "p", "choice": "once"}),
                  ("clarify.respond", {"execution_generation": 1, "prompt_id": "p", "answer": "a"}),
                  ("prompt.receipt", {"admission_id": "a"}), ("session.detach", {"subscription_id": "s"})]
-        for method, params in calls:
+        for i, (method, params) in enumerate(calls):
             with self.subTest(method=method):
-                self.assertDenied(self.client(method, {**params, "session_id": "local-another-chat"}), "not_bot_chat")
-                self.assertEqual(self.client(method, {**params, "session_id": BOT})[0], "forward")
+                self.assertDenied(self.client(method, {**params, "session_id": "local-another-chat"}, rid=f"x{i}"), "not_bot_chat")
+                self.assertEqual(self.client(method, {**params, "session_id": BOT}, rid=f"c{i}")[0], "forward")
 
     def test_resume_by_title_is_only_the_bot_chat(self):
         self.assertEqual(self.client("session.resume", {"title": "Bot Chat"})[0], "forward")
@@ -172,6 +172,31 @@ class ScopePolicyTest(unittest.TestCase):
         self.assertEqual(self.client("client.capabilities", {"client": {"name": "hermione-android", "kind": "mobile"}})[0], "forward")
         self.assertDenied(self.client("client.capabilities", {"client": {"name": "x", "kind": "mobile", "device": "y"}}))
 
+    def test_a_request_id_in_flight_is_not_reused(self):
+        self.assertEqual(self.client("ping", rid="d1")[0], "forward")
+        self.assertDenied(self.client("ping", rid="d1"))  # the gateway's one answer could only settle one of them
+        self.scope.gateway_frame({"jsonrpc": "2.0", "id": "d1", "result": {}})
+        self.assertEqual(self.client("ping", rid="d1")[0], "forward")  # answered: free again
+
+    def test_unanswered_requests_expire_instead_of_wedging_the_socket(self):
+        now = [1000.0]
+        self.scope.clock = lambda: now[0]
+        for i in range(300):
+            self.client("ping", rid=f"p{i}")
+        self.assertDenied(self.client("ping", rid="late"))  # too many in flight
+        now[0] += 3600  # the gateway never answered any of them
+        self.assertEqual(self.client("ping", rid="late")[0], "forward")
+        # An answer to an expired request no longer reaches the phone.
+        self.assertEqual(self.scope.gateway_frame({"jsonrpc": "2.0", "id": "p0", "result": {}})[0], "drop")
+
+    def test_resume_by_the_root_id_survives_compaction(self):
+        # After compaction the lookup's session_id is the new tip and its id the lineage root; the app
+        # resumes by the root (Hermes resolves it to the tip), never by an older tip it cached.
+        scope = BotChatScope("default", {"local-tip-2", "local-root"})
+        self.assertEqual(scope.client_frame({"id": "r", "method": "session.resume", "params": {"session_id": "local-root"}})[0], "forward")
+        verdict = scope.client_frame({"id": "o", "method": "session.resume", "params": {"session_id": "local-tip-1"}})
+        self.assertEqual(verdict[1]["error"]["data"]["reason"], "not_bot_chat")
+
     def test_resume_result_teaches_the_new_lineage_tip(self):
         self.client("session.resume", {"title": "Bot Chat"}, rid="r1")
         self.scope.gateway_frame({"jsonrpc": "2.0", "id": "r1", "result": {"session_id": "local-tip-2", "stored_session_id": "local-tip-2"}})
@@ -186,7 +211,8 @@ class SharedChatHttpTest(unittest.TestCase):
         (d / "token").write_text(f"{TOKEN}\n")
         self.gw = FakeGateway(d / "hermes", served=("default", "scout"))
         self.gw.start()
-        self.cfg = load(environ=_env(d, **{"HERMES_BRIDGE_SHARED_CHAT": "true", **extra}))
+        self.cfg = load(environ=_env(d, **{"HERMES_BRIDGE_SHARED_CHAT": "true", "HERMES_BRIDGE_ALLOWED_PROFILES": "default,scout",
+                                           **extra}))
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Bridge(self.cfg)))
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -242,13 +268,15 @@ class SharedChatHttpTest(unittest.TestCase):
         self.assertEqual(self.gw.calls, [])
 
     # ---- the WebSocket relay
-    def dial(self, path="/v1/profiles/default/bot-chat/socket", key=KEY, protocols="hermes-gateway-v1"):
+    def dial(self, path="/v1/profiles/default/bot-chat/socket", key=KEY, protocols="hermes-gateway-v1", origin=None):
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         wskey = base64.b64encode(os.urandom(16)).decode()
         head = (f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {wskey}\r\nSec-WebSocket-Version: 13\r\n")
         if protocols:
             head += f"Sec-WebSocket-Protocol: {protocols}\r\n"
+        if origin:
+            head += f"Origin: {origin}\r\n"
         if key:
             head += f"Authorization: Bearer {key}\r\n"
         sock.sendall((head + "\r\n").encode())
@@ -259,6 +287,14 @@ class SharedChatHttpTest(unittest.TestCase):
                 break
             data += chunk
         status = int(data.split(b" ", 2)[1])
+        head_part, _, rest = data.partition(b"\r\n\r\n")
+        length = next((int(ln.split(b":", 1)[1]) for ln in head_part.split(b"\r\n") if ln.lower().startswith(b"content-length:")), 0)
+        while status != 101 and len(rest) < length:  # a refusal's JSON body, for its error code
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+            data += chunk
         return sock, status, data
 
     def test_socket_auth_and_scope_happen_before_the_gateway(self):
@@ -269,6 +305,72 @@ class SharedChatHttpTest(unittest.TestCase):
         sock.close()
         self.assertEqual(status, 400)
         self.assertEqual(self.gw.calls, [])
+
+    def test_browser_origins_are_refused(self):
+        for origin in ("https://evil.example", "http://127.0.0.1:3000", "null"):
+            with self.subTest(origin=origin):
+                sock, status, data = self.dial(origin=origin)
+                sock.close()
+                self.assertEqual(status, 403, data)
+                self.assertIn(b"origin_forbidden", data)
+        self.assertEqual(self.gw.calls, [])
+        # The app names itself with a non-web origin (React Native on Android sends a default
+        # https Origin unless one is given).
+        sock, status, _ = self.dial(origin="android-app://hermione")
+        sock.close()
+        self.assertEqual(status, 101)
+
+    def _wait_status(self, want, path="/v1/profiles/default/bot-chat/socket"):
+        for _ in range(100):
+            sock, status, data = self.dial(path)
+            if status == want:
+                return sock, status, data
+            sock.close()
+            time.sleep(0.05)
+        self.fail(f"never got {want}")
+
+    def test_concurrent_sockets_are_capped_per_profile(self):
+        self.tearDown()
+        self.setUp(HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS_PER_PROFILE="1", HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS="2")
+        first, status, _ = self.dial()
+        self.assertEqual(status, 101)
+        sock, status, data = self.dial()
+        sock.close()
+        self.assertEqual(status, 429, data)
+        self.assertIn(b"too_many_sockets", data)
+        self.assertIn(b"Retry-After:", data)
+        scout, status, _ = self.dial("/v1/profiles/scout/bot-chat/socket")
+        self.assertEqual(status, 101)
+        self.assertEqual(self.gw.calls.count("session-ticket"), 2, "a refused socket mints no ticket")
+        # Closing a socket frees its slot.
+        from hermes_bridge.relay import ClientSocket
+        ClientSocket(first).close()
+        again, status, _ = self._wait_status(101)
+        again.close()
+        scout.close()
+
+    def test_concurrent_sockets_are_capped_overall(self):
+        self.tearDown()
+        self.setUp(HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS_PER_PROFILE="1", HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS="1")
+        first, status, _ = self.dial()
+        self.assertEqual(status, 101)
+        sock, status, data = self.dial("/v1/profiles/scout/bot-chat/socket")
+        sock.close()
+        self.assertEqual(status, 429, data)
+        first.close()
+
+    def test_gateway_tickets_are_rate_limited(self):
+        self.tearDown()
+        self.setUp(HERMES_BRIDGE_GATEWAY_TICKETS_PER_MINUTE="2")
+        self.assertEqual(self.req("/v1/profiles/default/bot-chat")[0], 200)
+        self.assertEqual(self.req("/v1/profiles/default/bot-chat/messages")[0], 200)
+        status, body = self.req("/v1/profiles/default/bot-chat")
+        self.assertEqual((status, body["error"]["code"]), (429, "rate_limited"), body)
+        self.assertGreater(body["error"]["retry_after"], 0)
+        sock, status, _ = self.dial()
+        sock.close()
+        self.assertEqual(status, 429)
+        self.assertEqual(self.gw.calls.count("session-ticket"), 2)
 
     def test_disabled_unless_configured(self):
         self.tearDown()
@@ -388,8 +490,36 @@ class SharedChatHttpTest(unittest.TestCase):
 
 
 class SharedChatConfigTest(unittest.TestCase):
+    base = {"HERMES_BRIDGE_KEY_FILE": "/k", "HERMES_BRIDGE_DASHBOARD_TOKEN_FILE": "/t", "HERMES_BRIDGE_ALLOWED_PROFILES": "default"}
+
+    def test_shared_chat_needs_an_explicit_profile_allowlist(self):
+        # Without allowed_profiles the bridge key would reach every profile's Bot Chat, the default one included.
+        legacy = {k: v for k, v in self.base.items() if k != "HERMES_BRIDGE_ALLOWED_PROFILES"}
+        with self.assertRaisesRegex(ConfigError, "allowed_profiles"):
+            load(environ={**legacy, "HERMES_BRIDGE_SHARED_CHAT": "true"})
+        with self.assertRaisesRegex(ConfigError, "allowed_profiles"):
+            load(environ={**legacy, "HERMES_BRIDGE_SHARED_CHAT": "true", "HERMES_BRIDGE_NEW_PROFILE_PREFIX": "mobile-"})
+        self.assertFalse(load(environ=legacy).shared_chat)  # a bridge without the relay still loads
+
+    def test_relay_limits(self):
+        cfg = load(environ=self.base)
+        self.assertEqual((cfg.shared_chat_max_sockets_per_profile, cfg.shared_chat_max_sockets, cfg.gateway_tickets_per_minute),
+                         (4, 16, 60))
+        cfg = load(environ={**self.base, "HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS": "8",
+                            "HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS_PER_PROFILE": "2", "HERMES_BRIDGE_GATEWAY_TICKETS_PER_MINUTE": "30"})
+        self.assertEqual((cfg.shared_chat_max_sockets_per_profile, cfg.shared_chat_max_sockets, cfg.gateway_tickets_per_minute),
+                         (2, 8, 30))
+        for var, value in (("HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS", "0"), ("HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS", "many"),
+                           ("HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS_PER_PROFILE", "-1"),
+                           ("HERMES_BRIDGE_GATEWAY_TICKETS_PER_MINUTE", "100000"), ("HERMES_BRIDGE_GATEWAY_TICKETS_PER_MINUTE", "1.5")):
+            with self.subTest(var=var, value=value), self.assertRaises(ConfigError):
+                load(environ={**self.base, var: value})
+        with self.assertRaisesRegex(ConfigError, "per profile"):
+            load(environ={**self.base, "HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS": "2",
+                          "HERMES_BRIDGE_SHARED_CHAT_MAX_SOCKETS_PER_PROFILE": "3"})
+
     def test_flag_parsing(self):
-        base = {"HERMES_BRIDGE_KEY_FILE": "/k", "HERMES_BRIDGE_DASHBOARD_TOKEN_FILE": "/t"}
+        base = self.base
         self.assertFalse(load(environ=base).shared_chat)
         self.assertTrue(load(environ={**base, "HERMES_BRIDGE_SHARED_CHAT": "true"}).shared_chat)
         with self.assertRaises(ConfigError):

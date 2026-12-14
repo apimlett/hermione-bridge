@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 
 from . import TESTED_HERMES, __version__
 from .config import Config, ConfigError
-from .gateway import Gateway, GatewayRefused, GatewayUnavailable
+from .gateway import Gateway, GatewayRateLimited, GatewayRefused, GatewayUnavailable
 from .relay import BOT_CHAT_TITLE, BotChatScope, Relay, handshake_problem
 from .upstream import Dashboard, UpstreamResponse, UpstreamUnreachable, quote
 
@@ -57,7 +57,9 @@ class Bridge:
     def __init__(self, cfg: Config, dashboard: Optional[Dashboard] = None, gateway: Optional[Gateway] = None):
         self.cfg = cfg
         self.dash = dashboard or Dashboard(cfg.dashboard_url, cfg.dashboard_token, cfg.timeout)
-        self.gateway = gateway or Gateway(cfg.hermes_home, cfg.timeout)
+        self.gateway = gateway or Gateway(cfg.hermes_home, cfg.timeout, cfg.gateway_tickets_per_minute)
+        self._relays: dict[str, int] = {}  # open relay sockets per profile
+        self._relay_lock = threading.Lock()
         self._compat: Optional[tuple[float, dict]] = None
         self._compat_lock = threading.Lock()
         self.routes: list[tuple[str, re.Pattern, Callable[..., Result], bool, bool]] = []
@@ -637,6 +639,8 @@ class Bridge:
     def _gateway(self, p: str, method: str, params: dict) -> Any:
         try:
             return self.gateway.call(p, method, params)
+        except GatewayRateLimited as e:
+            raise _rate_limited(e) from None
         except GatewayUnavailable as e:
             log.warning("gateway unavailable for profile %s: %s (%s)", p, e.code, e)
             raise HttpError(503, "commands_unavailable", str(e), reason=e.code) from None
@@ -715,6 +719,8 @@ class Bridge:
     def _gateway_read(self, p: str, calls: list) -> list:
         try:
             return self.gateway.read(p, calls)
+        except GatewayRateLimited as e:
+            raise _rate_limited(e) from None
         except GatewayUnavailable as e:
             log.warning("gateway unavailable for profile %s: %s (%s)", p, e.code, e)
             raise HttpError(503, "chat_unavailable", str(e), reason=e.code) from None
@@ -762,27 +768,68 @@ class Bridge:
         problem = handshake_problem(headers)
         if problem == "upgrade_required":
             raise HttpError(426, "upgrade_required", "This endpoint is a WebSocket (hermes-gateway-v1).")
+        if problem == "origin_forbidden":
+            raise HttpError(403, "origin_forbidden", "Browsers can't open the Bot Chat relay; it's for the app.")
         if problem:
             raise HttpError(400, problem, "Send a WebSocket upgrade offering exactly the hermes-gateway-v1 protocol.")
+        release = self._claim_relay(p)
         try:
             upstream = self.gateway.open(p)
+        except GatewayRateLimited as e:
+            release()
+            raise _rate_limited(e) from None
         except GatewayUnavailable as e:
+            release()
             log.warning("gateway unavailable for profile %s: %s (%s)", p, e.code, e)
             raise HttpError(503, "chat_unavailable", str(e), reason=e.code) from None
+        except BaseException:
+            release()
+            raise
         try:
             row = self._bot_chat_row(upstream.rpc(*self._LOOKUP))
         except GatewayRefused as e:
             upstream.close()
+            release()
             raise HttpError(502, f"hermes_{e.reason}", f"Hermes refused the lookup ({e.reason}).") from None
         except GatewayUnavailable as e:
             upstream.close()
+            release()
             raise HttpError(503, "chat_unavailable", str(e), reason=e.code) from None
         except BaseException:
             upstream.close()
+            release()
             raise
         upstream.persist()
         ids = {row["session_id"]} | ({row["id"]} if isinstance(row.get("id"), str) else set())
-        return 101, Relay(BotChatScope(p, ids), upstream)
+        return 101, Relay(BotChatScope(p, ids), upstream, on_close=release)
+
+    def _claim_relay(self, p: str) -> Callable[[], None]:
+        """A slot for one relay socket (released when it closes), or 429 when the profile or the bridge is full."""
+        with self._relay_lock:
+            if sum(self._relays.values()) >= self.cfg.shared_chat_max_sockets:
+                raise HttpError(429, "too_many_sockets", "The bridge has as many Bot Chat connections open as it allows; "
+                                "close one or try again shortly.", retry_after=5)
+            if self._relays.get(p, 0) >= self.cfg.shared_chat_max_sockets_per_profile:
+                raise HttpError(429, "too_many_sockets", "This bot has as many Bot Chat connections open as the bridge "
+                                "allows; close one or try again shortly.", retry_after=5)
+            self._relays[p] = self._relays.get(p, 0) + 1
+        done = threading.Lock()
+
+        def release() -> None:
+            if not done.acquire(blocking=False):
+                return
+            with self._relay_lock:
+                left = self._relays.get(p, 0) - 1
+                if left > 0:
+                    self._relays[p] = left
+                else:
+                    self._relays.pop(p, None)
+        return release
+
+
+def _rate_limited(e: GatewayRateLimited) -> HttpError:
+    log.warning("gateway ticket budget spent; refusing for %ss", e.retry_after)
+    return HttpError(429, "rate_limited", str(e), retry_after=e.retry_after)
 
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$")

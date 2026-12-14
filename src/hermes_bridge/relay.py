@@ -30,7 +30,8 @@ import secrets
 import socket
 import struct
 import threading
-from typing import Any, Optional
+import time
+from typing import Any, Callable, Optional
 
 log = logging.getLogger("hermes_bridge")
 
@@ -39,6 +40,8 @@ BOT_CHAT_TITLE = "Bot Chat"
 MAX_PHONE_MESSAGE = 1024 * 1024
 PHONE_IDLE_SECONDS = 75   # no frame at all (pongs count) for this long: the phone is gone
 PHONE_PING_SECONDS = 25   # keeps Android, Tailscale and the proxy from idling the socket out
+MAX_PENDING = 256         # phone requests awaiting the gateway's answer on one socket
+PENDING_SECONDS = 120     # an unanswered request is forgotten after this long (the app gives up at 20 s)
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 # What the phone may send: method -> (allowed param keys, required keys). Everything else is refused
@@ -124,8 +127,10 @@ class BotChatScope:
     def __init__(self, profile: str, session_ids: set[str]):
         self.profile = profile
         self.session_ids = set(session_ids)
-        self._pending: dict[Any, str] = {}  # phone request id -> method, awaiting the gateway's answer
+        # phone request id -> (method, when sent), awaiting the gateway's answer
+        self._pending: dict[Any, tuple[str, float]] = {}
         self._lock = threading.Lock()
+        self.clock = time.monotonic
 
     # ---- phone -> gateway
     def client_frame(self, frame: Any) -> tuple[str, Optional[dict]]:
@@ -153,9 +158,14 @@ class BotChatScope:
         if not self._in_scope(method, params):
             return "reply", _error(rid, 4003, "not_bot_chat", "The phone may only use this profile's Bot Chat.")
         with self._lock:
-            if len(self._pending) > 256:
+            now = self.clock()
+            for stale in [k for k, (_, at) in self._pending.items() if now - at > PENDING_SECONDS]:
+                del self._pending[stale]  # never answered: forget it so it can't wedge the socket
+            if rid in self._pending:
+                return "reply", _error(rid, 4003, "bridge_denied", "That request id is already in flight; use a new one.")
+            if len(self._pending) >= MAX_PENDING:
                 return "reply", _error(rid, 4003, "bridge_denied", "Too many requests in flight.")
-            self._pending[rid] = method
+            self._pending[rid] = (method, now)
         return "forward", {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
 
     def _value_problem(self, method: str, params: dict) -> Optional[str]:
@@ -208,7 +218,8 @@ class BotChatScope:
             return "drop", None
         rid = frame.get("id")
         with self._lock:
-            asked = self._pending.pop(rid, None) if isinstance(rid, (str, int)) else None
+            entry = self._pending.pop(rid, None) if isinstance(rid, (str, int)) else None
+        asked = entry[0] if entry else None
         if asked is None:
             return "drop", None  # the bridge's own lookup, or nothing the phone asked for
         result = frame.get("result")
@@ -239,6 +250,12 @@ def handshake_problem(headers: dict[str, str]) -> Optional[str]:
     """Why an upgrade request can't be accepted, or None. ``headers`` keys are lower-case."""
     if headers.get("upgrade", "").lower() != "websocket" or "upgrade" not in headers.get("connection", "").lower():
         return "upgrade_required"
+    origin = headers.get("origin", "").strip().lower()
+    if origin == "null" or origin.startswith(("http://", "https://")):
+        # A browser page (any web origin, or an opaque one). Browsers can't send the bearer header on a
+        # WebSocket, but refuse them outright anyway. The app names itself with a non-web origin:
+        # React Native on Android adds a default https Origin unless one is given (WebSocketModule).
+        return "origin_forbidden"
     if headers.get("sec-websocket-version") != "13":
         return "bad_websocket_version"
     try:
@@ -359,11 +376,21 @@ class ClientSocket(_Framed):
 class Relay:
     """One phone connection relayed to one gateway socket under a :class:`BotChatScope`."""
 
-    def __init__(self, scope: BotChatScope, upstream):
+    def __init__(self, scope: BotChatScope, upstream, on_close: Optional[Callable[[], None]] = None):
         self.scope = scope
         self.upstream = upstream  # gateway._WebSocket, already persisted
         self.protocol = WS_PROTOCOL
         self._done = threading.Event()
+        self._on_close = on_close
+        self._released = threading.Lock()
+
+    def abort(self) -> None:
+        """Close the gateway side and free the socket's slot (the upgrade failed, or the relay ended)."""
+        self._done.set()
+        with contextlib.suppress(OSError):
+            self.upstream.close()
+        if self._on_close is not None and self._released.acquire(blocking=False):
+            self._on_close()
 
     def run(self, sock: socket.socket, reader) -> None:
         phone = _Framed(sock, reader, masked=False, max_message=MAX_PHONE_MESSAGE)
@@ -377,7 +404,7 @@ class Relay:
         finally:
             self._done.set()
             phone.close()
-            self.upstream.close()
+            self.abort()
             down.join(timeout=5)
             log.info("bot chat relay for profile %s closed", self.scope.profile)
 

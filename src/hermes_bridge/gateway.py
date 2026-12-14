@@ -28,6 +28,7 @@ import stat
 import struct
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -52,6 +53,14 @@ class GatewayUnavailable(Exception):
         self.code = code
 
 
+class GatewayRateLimited(GatewayUnavailable):
+    """The bridge's own ticket budget is spent (``gateway_tickets_per_minute``); retry after ``retry_after`` s."""
+
+    def __init__(self, retry_after: int):
+        super().__init__("rate_limited", "Too many requests to Hermes's gateway from the bridge; try again shortly.")
+        self.retry_after = retry_after
+
+
 class GatewayRefused(Exception):
     """The gateway answered the call with a JSON-RPC error (``reason`` like ``unsupported_command``)."""
 
@@ -65,9 +74,24 @@ def profile_home(root: Path, profile: str) -> Path:
 
 
 class Gateway:
-    def __init__(self, hermes_root: Path, timeout: float = 30.0):
+    def __init__(self, hermes_root: Path, timeout: float = 30.0, tickets_per_minute: int = 60):
         self.root = Path(hermes_root).expanduser()
         self.timeout = timeout
+        # Every open mints a ticket in Hermes's TicketStore, which Desktop, the TUI and the Webapp share
+        # (MAX_ENTRIES 1024, 30 s TTL; gateway/runtime_bootstrap.py). A sliding one-minute window keeps a
+        # misbehaving phone (or a stolen bridge key) from crowding them out.
+        self.tickets_per_minute = tickets_per_minute
+        self._mints: deque[float] = deque()
+        self._mint_lock = threading.Lock()
+
+    def _spend_ticket(self) -> None:
+        with self._mint_lock:
+            now = time.monotonic()
+            while self._mints and now - self._mints[0] >= 60:
+                self._mints.popleft()
+            if len(self._mints) >= self.tickets_per_minute:
+                raise GatewayRateLimited(max(1, int(60 - (now - self._mints[0])) + 1))
+            self._mints.append(now)
 
     def call(self, profile: str, method: str, params: dict, timeout: Optional[float] = None) -> Any:
         if method not in METHODS:
@@ -93,6 +117,7 @@ class Gateway:
         deadline = time.monotonic() + (timeout or self.timeout)
         home = profile_home(self.root, profile)
         control, ident, profile_id = self._discover(home)
+        self._spend_ticket()
         grant = _control_request(control, {"protocol": 1, "id": 1, "verb": "session-ticket", "params": {
             "profile_id": profile_id, "instance_id": ident["instance_id"], "purpose": "interactive"}}, deadline)
         result = grant.get("result") if grant.get("ok") is True else None

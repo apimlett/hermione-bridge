@@ -45,10 +45,14 @@ def make_handler(bridge: Bridge):
         def _upgrade(self, relay, headers) -> None:
             """Switch to the WebSocket the bridge accepted (relay.Relay) and relay until either side closes."""
             self.close_connection = True
-            self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                              f"Sec-WebSocket-Accept: {accept_key(headers['sec-websocket-key'])}\r\n"
-                              f"Sec-WebSocket-Protocol: {relay.protocol}\r\n\r\n").encode())
-            self.wfile.flush()
+            try:
+                self.wfile.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                                  f"Sec-WebSocket-Accept: {accept_key(headers['sec-websocket-key'])}\r\n"
+                                  f"Sec-WebSocket-Protocol: {relay.protocol}\r\n\r\n").encode())
+                self.wfile.flush()
+            except OSError:
+                relay.abort()  # the phone left before the upgrade: free the gateway socket and its slot
+                return
             relay.run(self.connection, self.rfile)
 
         def _send(self, status: int, payload) -> None:
@@ -58,6 +62,9 @@ def make_handler(bridge: Bridge):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            retry = payload.get("error", {}).get("retry_after") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else None
+            if status == 429 and isinstance(retry, int):
+                self.send_header("Retry-After", str(retry))
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
